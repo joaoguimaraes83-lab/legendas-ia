@@ -5,24 +5,43 @@
 const http=require('http'),fs=require('fs'),path=require('path');
 const PORT=process.env.PORT||7000, CACHE=path.join(__dirname,'cache');
 fs.mkdirSync(CACHE,{recursive:true});
-const manifest={id:'org.legendas.ia',version:'0.1.0',name:'Legendas IA PT',description:'Traduz legendas inglesas para portugues europeu com IA',resources:['subtitles'],types:['movie','series'],idPrefixes:['tt'],catalogs:[],behaviorHints:{configurable:false}};
+const manifest={id:'org.legendas.ia',version:'0.2.0',name:'Legendas IA PT',description:'Traduz legendas inglesas para portugues europeu com IA',resources:['subtitles'],types:['movie','series'],idPrefixes:['tt'],catalogs:[],behaviorHints:{configurable:false}};
+const sleep=ms=>new Promise(r=>setTimeout(r,ms));
 async function gemini(prompt){
-  const r=await fetch('https://generativelanguage.googleapis.com/v1beta/models/gemini-flash-lite-latest:generateContent',{
-    method:'POST',headers:{'Content-Type':'application/json','x-goog-api-key':process.env.GEMINI_API_KEY||''},
-    body:JSON.stringify({contents:[{parts:[{text:prompt}]}],generationConfig:{temperature:0.2}})});
-  if(!r.ok) throw new Error('Gemini '+r.status);
-  const d=await r.json(); return d.candidates[0].content.parts[0].text;
+  let delay=5000;
+  for(let attempt=0;attempt<6;attempt++){
+    const r=await fetch('https://generativelanguage.googleapis.com/v1beta/models/gemini-flash-lite-latest:generateContent',{
+      method:'POST',headers:{'Content-Type':'application/json','x-goog-api-key':process.env.GEMINI_API_KEY||''},
+      body:JSON.stringify({contents:[{parts:[{text:prompt}]}],generationConfig:{temperature:0.2}})});
+    if(r.ok){const d=await r.json(); return d.candidates[0].content.parts[0].text;}
+    const body=await r.text().catch(()=>'');
+    if(r.status!==429&&r.status<500) throw new Error('Gemini '+r.status+' '+body.slice(0,200));
+    let wait=delay;
+    const ra=r.headers.get('retry-after'); if(ra&&!isNaN(+ra)) wait=Math.max(wait,+ra*1000);
+    const m=body.match(/retryDelay"?\s*:\s*"([\d.]+)s"/); if(m) wait=Math.max(wait,Math.ceil(+m[1]*1000)+1000);
+    console.log('Gemini',r.status,'retry in',wait,'ms attempt',attempt+1);
+    await sleep(wait); delay=Math.min(delay*2,120000);
+  }
+  throw new Error('Gemini 429 limite atingido, tente mais tarde');
 }
 function parse(srt){return srt.trim().split(/\n\s*\n/).map(b=>{const l=b.trim().split('\n');return l.length>=3&&l[1].includes('-->')?[l[0],l[1],l.slice(2).join(' ')]:null}).filter(Boolean)}
-async function translateSrt(srt){
-  const blocks=parse(srt),out=[];
-  for(let i=0;i<blocks.length;i+=40){
-    const chunk=blocks.slice(i,i+40);
+async function translateSrt(srt,key){
+  const blocks=parse(srt),out=new Array(blocks.length);
+  const progressFile=path.join(CACHE,key+'.progress.json');
+  let done={}; try{done=JSON.parse(fs.readFileSync(progressFile,'utf8'))}catch(e){}
+  for(let i=0;i<blocks.length;i+=100){
+    const chunk=blocks.slice(i,i+100);
+    if(done[i]&&done[i].length===chunk.length){chunk.forEach((b,j)=>out[i+j]=[b[0],b[1],done[i][j]]);continue;}
     const numbered=chunk.map((b,j)=>`${j+1}. ${b[2]}`).join('\n');
     const reply=await gemini('Translate each numbered subtitle line to European Portuguese (PT-PT), natural spoken style. Reply with the same numbering, one line each, nothing else:\n'+numbered);
     const got={}; for(const line of reply.split('\n')){const m=line.trim().match(/^(\d+)[.)]\s*(.*)/); if(m)got[+m[1]]=m[2]}
-    chunk.forEach((b,j)=>out.push([b[0],b[1],got[j+1]||b[2]]));
+    const lines=chunk.map((b,j)=>got[j+1]||b[2]);
+    done[i]=lines; fs.writeFileSync(progressFile,JSON.stringify(done));
+    chunk.forEach((b,j)=>out[i+j]=[b[0],b[1],lines[j]]);
+    console.log('translated',Math.min(i+100,blocks.length),'/',blocks.length);
+    if(i+100<blocks.length) await sleep(4500);
   }
+  try{fs.unlinkSync(progressFile)}catch(e){}
   return out.map(b=>b.join('\n')).join('\n\n')+'\n';
 }
 async function englishSrt(type,id){
@@ -50,7 +69,7 @@ const server=http.createServer(async(req,res)=>{
     m=url.pathname.match(/^\/srt\/(movie|series)\/(.+)\.srt$/);
     if(m){const key=m[2].replace(/[^a-zA-Z0-9:]/g,'_'),file=path.join(CACHE,key+'.pt.srt');
       if(fs.existsSync(file)) return send(200,'text/plain; charset=utf-8',fs.readFileSync(file));
-      const pt=await translateSrt(await englishSrt(m[1],m[2]));
+      const pt=await translateSrt(await englishSrt(m[1],m[2]),key);
       fs.writeFileSync(file,pt); return send(200,'text/plain; charset=utf-8',pt);}
     send(404,'text/plain','not found');
   }catch(e){send(500,'text/plain',String(e.message||e))}
