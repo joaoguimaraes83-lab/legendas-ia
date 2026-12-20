@@ -5,7 +5,7 @@
 const http=require('http'),fs=require('fs'),path=require('path');
 const PORT=process.env.PORT||7000, CACHE=path.join(__dirname,'cache');
 fs.mkdirSync(CACHE,{recursive:true});
-const manifest={id:'org.legendas.ia',version:'0.2.0',name:'Legendas IA PT',description:'Traduz legendas inglesas para portugues europeu com IA',resources:['subtitles'],types:['movie','series'],idPrefixes:['tt'],catalogs:[],behaviorHints:{configurable:false}};
+const manifest={id:'org.legendas.ia',version:'0.3.0',name:'Legendas IA PT',description:'Traduz legendas inglesas para portugues europeu com IA',resources:['subtitles'],types:['movie','series'],idPrefixes:['tt'],catalogs:[],behaviorHints:{configurable:false}};
 const sleep=ms=>new Promise(r=>setTimeout(r,ms));
 async function gemini(prompt){
   let delay=5000;
@@ -44,19 +44,39 @@ async function translateSrt(srt,key){
   try{fs.unlinkSync(progressFile)}catch(e){}
   return out.map(b=>b.join('\n')).join('\n\n')+'\n';
 }
+async function openSubtitlesList(type,id){
+  const base=process.env.OPENSUBTITLES_ADDON||'https://opensubtitles-v3.strem.io';
+  const r=await fetch(`${base}/subtitles/${type}/${id}.json`);
+  if(!r.ok) throw new Error('OpenSubtitles '+r.status);
+  const d=await r.json(); return d.subtitles||[];
+}
+async function fetchSrt(entry){
+  if(!entry) return null;
+  try{const s=await fetch(entry.url); if(!s.ok) return null; const t=await s.text();
+    return t.includes('-->')?t:null;}catch(e){return null}
+}
+// Instant path: existing Portuguese subtitle (PT first, then BR), no AI needed
+async function portugueseSrt(type,id){
+  try{
+    const subs=await openSubtitlesList(type,id);
+    for(const lang of ['por','pob']){
+      const t=await fetchSrt(subs.find(s=>s.lang===lang));
+      if(t){console.log('legenda portuguesa existente',lang,id); return t;}
+    }
+  }catch(e){console.log('sem legenda portuguesa',e.message)}
+  return null;
+}
 async function englishSrt(type,id){
   const [imdb,season,episode]=id.split(':');
   if(process.env.SUBTITLE_SOURCE_URL){
     const url=process.env.SUBTITLE_SOURCE_URL.replace('{imdb}',imdb).replace('{season}',season||'').replace('{episode}',episode||'');
     const r=await fetch(url); if(r.ok) return await r.text();
   }
-  const base=process.env.OPENSUBTITLES_ADDON||'https://opensubtitles-v3.strem.io';
-  const r=await fetch(`${base}/subtitles/${type}/${id}.json`);
-  if(!r.ok) throw new Error('OpenSubtitles '+r.status);
-  const d=await r.json();
-  const en=(d.subtitles||[]).find(s=>(s.lang||'').startsWith('en'));
+  const subs=await openSubtitlesList(type,id);
+  const en=subs.find(s=>(s.lang||'').startsWith('en'));
   if(!en) throw new Error('sem legenda inglesa');
-  const s=await fetch(en.url); return await s.text();
+  const t=await fetchSrt(en); if(!t) throw new Error('legenda inglesa invalida');
+  return t;
 }
 const server=http.createServer(async(req,res)=>{
   const url=new URL(req.url,'http://x'), send=(code,type,body)=>{res.writeHead(code,{'Content-Type':type,'Access-Control-Allow-Origin':'*'});res.end(body)};
@@ -69,6 +89,8 @@ const server=http.createServer(async(req,res)=>{
     m=url.pathname.match(/^\/srt\/(movie|series)\/(.+)\.srt$/);
     if(m){const key=m[2].replace(/[^a-zA-Z0-9:]/g,'_'),file=path.join(CACHE,key+'.pt.srt');
       if(fs.existsSync(file)) return send(200,'text/plain; charset=utf-8',fs.readFileSync(file));
+      const existing=await portugueseSrt(m[1],m[2]);
+      if(existing){fs.writeFileSync(file,existing); return send(200,'text/plain; charset=utf-8',existing);}
       const pt=await translateSrt(await englishSrt(m[1],m[2]),key);
       fs.writeFileSync(file,pt); return send(200,'text/plain; charset=utf-8',pt);}
     send(404,'text/plain','not found');
