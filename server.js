@@ -1,18 +1,18 @@
-// Legendas Português por IA v0.5.0 - Stremio/Nuvio addon (no dependencies, Node 18+)
+// Legendas Português por IA v0.5.1 - Stremio/Nuvio addon (no dependencies, Node 18+)
 // Existing PT subtitle first; otherwise translate English with Gemini.
 // Env: GEMINI_API_KEY (host panel only). Optional SUBTITLE_SOURCE_URL,
 // OPENSUBTITLES_ADDON, GEMINI_BASE_URL (tests), TRANSLATE_CONCURRENCY.
-const http=require('http'),fs=require('fs'),path=require('path'),crypto=require('crypto');
+const http=require('http'),fs=require('fs'),path=require('path'),crypto=require('crypto'),zlib=require('zlib');
 const PORT=process.env.PORT||7000, CACHE=path.join(__dirname,'cache');
 const CONCURRENCY=Math.max(1,Math.min(4,+process.env.TRANSLATE_CONCURRENCY||2));
 const CHUNK=100;
 fs.mkdirSync(CACHE,{recursive:true});
-const manifest={id:'org.legendas.ia',version:'0.5.0',name:'Legendas Português por IA',
+const manifest={id:'org.legendas.ia',version:'0.5.1',name:'Legendas Português por IA',
   description:'Legenda portuguesa existente ou tradução IA do inglês para português europeu',
   resources:[{name:'subtitles',types:['movie','series'],idPrefixes:['tt']}],
   types:['movie','series'],idPrefixes:['tt'],catalogs:[],behaviorHints:{configurable:false}};
 const sleep=ms=>new Promise(r=>setTimeout(r,ms));
-const UA='Mozilla/5.0 (compatible; LegendasPortuguesIA/0.5.0)';
+const UA='Mozilla/5.0 (compatible; LegendasPortuguesIA/0.5.1)';
 async function fetchT(url,opts={},ms=12000){
   const c=new AbortController(),t=setTimeout(()=>c.abort(),ms);
   const ext=opts.signal;
@@ -38,7 +38,9 @@ async function gemini(prompt){
         const d=await r.json().catch(()=>null);
         const text=d&&d.candidates&&d.candidates[0]&&d.candidates[0].content
           &&d.candidates[0].content.parts&&d.candidates[0].content.parts.map(p=>p.text||'').join('');
-        if(text)return text;
+        const fin=d&&d.candidates&&d.candidates[0]&&d.candidates[0].finishReason;
+        if(text&&fin!=='MAX_TOKENS')return text;
+        if(text&&fin==='MAX_TOKENS'){lastErr=new Error('Gemini truncado');break}
         lastErr=new Error('Gemini resposta vazia');break;
       }
       const body=await r.text().catch(()=>'');
@@ -58,7 +60,7 @@ async function gemini(prompt){
 }
 function cleanText(s){
   return s.replace(/<[^>]+>/g,'').replace(/&nbsp;/gi,' ').replace(/&amp;/gi,'&')
-    .replace(/&quot;/gi,'"').replace(/&#39;|&apos;/gi,"'").replace(/&#(\d+);/g,(_,n)=>String.fromCodePoint(+n)).replace(/\s+/g,' ').trim();
+    .replace(/&quot;/gi,'"').replace(/&#39;|&apos;/gi,"'").replace(/&#x([0-9a-f]+);/gi,(_,n)=>{try{return String.fromCodePoint(parseInt(n,16))}catch(e){return ''}}).replace(/&#(\d+);/g,(_,n)=>{try{return String.fromCodePoint(+n)}catch(e){return ''}}).replace(/\s+/g,' ').trim();
 }
 const TIMING_RE=/^(\d{1,2}):(\d{2}):(\d{2})[,.](\d{1,3})\s*-->\s*(\d{1,2}):(\d{2}):(\d{2})[,.](\d{1,3})/;
 function normTiming(line){
@@ -72,21 +74,50 @@ function normalizeSrt(t){
   return String(t).replace(/^\uFEFF/,'').split('\n')
     .map(l=>TIMING_RE.test(l.trim())?normTiming(l):l).join('\n');
 }
+function timingSecs(line){
+  const m=String(line).match(TIMING_RE);if(!m)return null;
+  const v=[+m[1],+m[2],+m[3],+m[5],+m[6],+m[7]];
+  if(v[1]>59||v[2]>59||v[4]>59||v[5]>59)return null;
+  const a=v[0]*3600+v[1]*60+v[2]+ +m[4].padEnd(3,'0')/1000;
+  const b=v[3]*3600+v[4]*60+v[5]+ +m[8].padEnd(3,'0')/1000;
+  return [a,b];
+}
 function parse(srt){
   return String(srt).replace(/^\uFEFF/,'').replace(/\r/g,'').trim().split(/\n\s*\n/).map(b=>{
     const l=b.trim().split('\n');
     const ti=l.findIndex(x=>x.includes('-->'));
-    if(ti<0||ti>=l.length-1)return null;
+    if(ti<0||ti>=l.length-1||!timingSecs(l[ti]))return null;
     const text=cleanText(l.slice(ti+1).join(' '));
     return text?[normTiming(l[ti]),text]:null;
   }).filter(Boolean);
 }
-function validSrt(t){return typeof t==='string'&&parse(t).filter(b=>TIMING_RE.test(b[0])).length>=5}
+function validSrt(t){return typeof t==='string'&&parse(t).length>=5}
+const AD_RE=/(opensubtitles|piratatuga|baixar.*legenda|legenda.*baixad|anuncie o seu produto|www\.[a-z0-9-]+\.(net|com|org|pt)\b|https?:\/\/)/i;
+// Rebuild every served PT file: renumber, sort, strip HTML/entities and
+// known ad/credit blocks, repair end<=start, drop exact duplicates.
+// Players are strict; source files often are not.
+function cleanSrt(t){
+  const seen=new Set(),out=[];
+  for(const [timing,text] of parse(t)){
+    if(AD_RE.test(text)&&text.length<140)continue;
+    const secs=timingSecs(timing);if(!secs)continue;
+    let [a,b]=secs;if(b<=a)b=a+2;
+    const key=a.toFixed(3)+'|'+text.toLowerCase();
+    if(seen.has(key))continue;seen.add(key);
+    const fmt=x=>{const h=Math.floor(x/3600),mi=Math.floor(x%3600/60),se=Math.floor(x%60),ms=Math.round((x-Math.floor(x))*1000);
+      return String(h).padStart(2,'0')+':'+String(mi).padStart(2,'0')+':'+String(se).padStart(2,'0')+','+String(ms).padStart(3,'0')};
+    out.push([a,fmt(a)+' --> '+fmt(b),wrapLine(text)]);
+  }
+  out.sort((x,y)=>x[0]-y[0]);
+  return out.map((b,i)=>(i+1)+'\n'+b[1]+'\n'+b[2]).join('\n\n')+'\n';
+}
 async function translateLines(texts){
   const numbered=texts.map((t,j)=>`${j+1}. ${t}`).join('\n');
   const reply=await gemini('Translate each numbered subtitle line to European Portuguese (PT-PT), natural spoken style. Reply with the same numbering, one line each, nothing else:\n'+numbered);
   const got={};for(const line of reply.split('\n')){
-    const m=line.trim().match(/^(\d+)[.)]\s*(.*)/);if(m&&m[2])got[+m[1]]=m[2].trim()}
+    const m=line.trim().replace(/^\*\*/,'').match(/^(\d+)\s*[.)\-:]+\s*(.*)/);
+    if(m&&m[2]&&+m[1]>=1&&+m[1]<=texts.length&&!got[+m[1]])
+      got[+m[1]]=m[2].replace(/\*\*$/,'').trim()}
   return texts.map((_,j)=>got[j+1]||null);
 }
 async function translateChunk(chunk,depth=0){
@@ -128,11 +159,16 @@ async function translateSrt(srt,key){
     }).catch(()=>{});
     return writeChain;
   };
-  const jobs=[];for(let i=0;i<blocks.length;i+=CHUNK)jobs.push(i);
+  const jobs=[];let start=0,chars=0;
+  for(let i=0;i<blocks.length;i++){
+    chars+=blocks[i][1].length;
+    if(i-start+1>=CHUNK||chars>6000){jobs.push([start,i+1]);start=i+1;chars=0}
+  }
+  if(start<blocks.length)jobs.push([start,blocks.length]);
   let next=0,finished=0;
   async function worker(){
     while(next<jobs.length){
-      const i=jobs[next++],chunk=blocks.slice(i,i+CHUNK);
+      const [i,end]=jobs[next++],chunk=blocks.slice(i,end);
       let lines=(done[i]&&done[i].length===chunk.length)?done[i]:await translateChunk(chunk);
       done[i]=lines;saveProgress();
       chunk.forEach((b,j)=>out[i+j]=[String(i+j+1),b[0],wrapLine(lines[j])]);
@@ -165,7 +201,7 @@ async function openSubtitlesList(type,id,extra){
 function extraParams(extra){
   const o={};
   for(const pair of String(extra||'').split('&')){
-    const i=pair.indexOf('=');if(i>0)o[pair.slice(0,i)]=pair.slice(i+1);
+    const i=pair.indexOf('=');if(i>0){try{o[pair.slice(0,i)]=decodeURIComponent(pair.slice(i+1))}catch(e){o[pair.slice(0,i)]=pair.slice(i+1)}}
   }
   return o;
 }
@@ -177,11 +213,12 @@ function scoreCandidate(c,extra,type,id){
   const name=normName((c.movieReleaseName||'')+' '+(c.subtitleFileName||''));
   const file=normName(extra.filename||'');
   if(file){
-    if(c.releaseGroup&&file.includes(normName(c.releaseGroup))){score+=300;why.push('group')}
-    for(const tok of ['web dl','webrip','bluray','blu ray','hdtv','dvdrip','2160p','1080p','720p','remux','proper','repack'])
-      if(file.includes(tok)&&name.includes(tok)){score+=40;why.push(tok)}
+    if(c.releaseGroup&&normName(c.releaseGroup).length>=3&&(' '+file+' ').includes(' '+normName(c.releaseGroup)+' ')){score+=300;why.push('group')}
+    for(const tok of ['web dl','webrip','bluray','blu ray','bdrip','brrip','hdtv','dvdrip','2160p','1080p','720p','480p','remux','proper','repack','x264','x265','hevc','h264','h265','amzn','nf','dsnp','atvp'])
+      if((' '+file+' ').includes(' '+tok+' ')&&(' '+name+' ').includes(' '+tok+' ')){score+=tok.length>4?45:25;why.push(tok)}
     // shared distinctive tokens between stream filename and release name
-    const ft=new Set(file.split(' ').filter(w=>w.length>3));
+    const generic=new Set(['the','and','with','from','1080p','720p','2160p','bluray','webrip','x264','x265','hevc','srt','multi','dual','eng','por','pob']);
+    const ft=new Set(file.split(' ').filter(w=>w.length>3&&!generic.has(w)));
     let shared=0;for(const w of new Set(name.split(' ')))if(ft.has(w))shared++;
     score+=Math.min(shared,8)*5;
   }
@@ -190,14 +227,16 @@ function scoreCandidate(c,extra,type,id){
   if(fps===23976||fps===23980){score+=120;why.push('fps23.976')}
   else if(fps===24000){score+=110;why.push('fps24')}
   else if(fps===25000){score-=120;why.push('fps25')}
-  else if(fps)score-=40;
+  else if(fps)score-=40;else score-=20;
   // g: community rating votes, log scale
   const g=parseInt(c.g,10)||0;score+=Math.min(60,Math.log10(g+1)*30);
   // modern source formats sync with modern streams; old rips often don't
   if(/web|bluray|blu ray/i.test(name))score+=30;
   if(/dvdrip|divx|xvid|hdtv/i.test(name))score-=25;
   if(/\b(cd1|cd2|part ?[12])\b/i.test(name))score-=200; // split files
-  if(/\b(sdh|hi|forced|cc)\b/i.test(name))score-=60;
+  if(/\b(sdh|hi|forced|forcada|cc)\b/i.test(name))score-=250;
+  if(/\b(cam|ts|telesync|hdcam|hardcoded|hc)\b/i.test(name))score-=200;
+  if(/\b(dual|multi|dublado)\b/i.test(name))score-=40;
   if(/trailer/i.test(name))score-=300;
   if(/25 ?fps/.test(name))score-=150; // name says 25fps even if fpsMilli lies
   if(/23 ?976|23 ?98/.test(name))score+=30;
@@ -226,7 +265,7 @@ function rankedCandidates(subs,langs,extra,type,id){
   // dedupe same release+fps (same file uploaded twice)
   const seen=new Set(),dedup=[];
   for(const r of out.sort((a,b)=>b.score-a.score)){
-    const k=normName(r.c.movieReleaseName||r.c.subtitleFileName)+'|'+(r.c.fpsMilli||'');
+    const k=normName(r.c.subtitleFileName||r.c.movieReleaseName);
     if(seen.has(k))continue;seen.add(k);dedup.push(r);
   }
   return dedup;
@@ -235,29 +274,49 @@ function rankedCandidates(subs,langs,extra,type,id){
 // forced/partial/trailer file never wins over a full subtitle.
 function srtStats(t){
   const blocks=parse(t);if(blocks.length<5)return null;
-  const toSec=ts=>{const m=ts.match(/(\d+):(\d+):(\d+),(\d+)/);return m?+m[1]*3600+ +m[2]*60+ +m[3]:0};
-  return {blocks:blocks.length,last:toSec(blocks[blocks.length-1][0].split('-->')[1]||'')};
+  let first=Infinity,last=0;
+  for(const b of blocks){const sec=timingSecs(b[0]);if(sec){first=Math.min(first,sec[0]);last=Math.max(last,sec[1])}}
+  return {blocks:blocks.length,first,last,perMin:last>0?blocks.length/(last/60):0};
 }
 function plausibleSrt(t,type){
   const st=srtStats(t);if(!st)return false;
-  return st.blocks>=30&&st.last>=(type==='series'?600:1800);
+  // Forced/partial files span the whole film with very few blocks;
+  // density separates them from real dialogue subtitles.
+  if(type==='series')return st.blocks>=60&&st.last>=600&&st.perMin>=3;
+  return st.blocks>=150&&st.last>=2400&&st.perMin>=3;
+}
+// Actual-content adjustment: a high-metadata-score forced file must not
+// beat a dense full subtitle.
+function contentScore(t,type){
+  const st=srtStats(t);if(!st)return -1000;
+  let v=0;
+  if(st.perMin<2)v-=400;else if(st.perMin<3.5)v-=150;else if(st.perMin>=5)v+=40;
+  if(type!=='series'&&st.blocks<150)v-=200;
+  if(type==='series'&&st.blocks<60)v-=200;
+  if(st.first>900)v-=100; // starts very late: partial/wrong episode
+  return v;
 }
 // Download the top scored candidates in parallel; highest score that is
 // a plausible full subtitle wins (not merely the fastest download).
-async function bestCandidate(subs,langs,baseUrl,extra,type,id){
-  const ranked=rankedCandidates(subs,langs,extra,type,id).slice(0,4);
-  if(!ranked.length)return null;
+async function validatedCandidates(subs,langs,baseUrl,extra,type,id,limit=4){
+  const ranked=rankedCandidates(subs,langs,extra,type,id).slice(0,Math.max(limit,6));
+  if(!ranked.length)return [];
   const texts=await Promise.all(ranked.map(r=>fetchSrt(r.c,baseUrl)));
-  for(let i=0;i<ranked.length;i++){
-    if(texts[i]&&plausibleSrt(texts[i],type)){
-      console.log('candidato',langs.join('/'),ranked[i].c.id,'score',Math.round(ranked[i].score),
-        ranked[i].why.join(','),ranked[i].c.movieReleaseName||'');
-      return {text:texts[i],cand:ranked[i]};
-    }
-  }
-  // fall back to any valid one, best score first
-  for(let i=0;i<ranked.length;i++)if(texts[i])return {text:texts[i],cand:ranked[i]};
-  return null;
+  const out=[];
+  ranked.forEach((r,i)=>{
+    if(!texts[i])return;
+    const cs=contentScore(texts[i],type);
+    out.push({text:texts[i],cand:r,total:r.score+cs,plausible:plausibleSrt(texts[i],type)});
+  });
+  out.sort((a,b)=>b.total-a.total);
+  const good=out.filter(x=>x.plausible);
+  return (good.length?good:out).slice(0,limit);
+}
+async function bestCandidate(subs,langs,baseUrl,extra,type,id){
+  const v=await validatedCandidates(subs,langs,baseUrl,extra,type,id,1);
+  if(v.length)console.log('candidato',langs.join('/'),v[0].cand.c.id,'score',Math.round(v[0].total),
+    v[0].cand.why.join(','),v[0].cand.c.movieReleaseName||'');
+  return v[0]||null;
 }
 // Cache the OpenSubtitles list briefly: list endpoint and /srt share it.
 const listCache=new Map();
@@ -303,41 +362,26 @@ async function fetchSrt(entry,baseUrl,signal){
   try{
     const url=new URL(entry.url,baseUrl).toString();
     const s=await fetchT(url,signal?{signal}:{},8000);
-    if(!s.ok)return null;
-    const buf=Buffer.from(await s.arrayBuffer());
-    if(buf.length>5*1024*1024)return null;
+    if(!s.ok||!s.body)return null;
+    const chunks=[];let total=0;
+    for await(const chunk of s.body){
+      total+=chunk.length;if(total>5*1024*1024)return null;
+      chunks.push(Buffer.from(chunk));
+    }
+    let buf=Buffer.concat(chunks);
+    if(buf.length>2&&buf[0]===0x1f&&buf[1]===0x8b)buf=zlib.gunzipSync(buf);
+    if(buf.length>2&&buf[0]===0x50&&buf[1]===0x4b)return null; // zip, not srt
     const t=decodeSrt(buf,entry);
     return validSrt(t)?t:null;
   }catch(e){return null}
 }
-// Candidates are ranked (hash/exact-release matches first). A lower
-// candidate finishing first may be the wrong release (out of sync), so
-// give the top candidate a grace window before accepting a faster one.
-async function raceLang(subs,langs,baseUrl){
-  for(const lang of langs){
-    const cands=subs.filter(s=>{
-      const l=String(s.lang||'').toLowerCase();
-      return lang==='en'?(l==='en'||l==='eng'):l===lang;
-    }).slice(0,5);
-    if(!cands.length)continue;
-    const controllers=cands.map(()=>new AbortController());
-    const promises=cands.map((c,i)=>fetchSrt(c,baseUrl,controllers[i].signal));
-    const first=await Promise.race([promises[0],sleep(2000).then(()=>undefined)]);
-    if(first){controllers.forEach((x,j)=>{if(j!==0)x.abort()});return first}
-    const hit=await new Promise(resolve=>{
-      let pending=promises.length;
-      promises.forEach((pr,i)=>pr.then(t=>{
-        if(t){controllers.forEach((x,j)=>{if(j!==i)x.abort()});resolve(t)}
-        else if(--pending===0)resolve(null);
-      }));
-    });
-    if(hit)return hit;
-  }
-  return null;
+function writeCache(file,text){
+  const tmp=file+'.'+process.pid+'.tmp';
+  fs.writeFileSync(tmp,text);fs.renameSync(tmp,file);
 }
 async function buildSrt(type,id,extra,key,onSource,candId){
   const file=path.join(CACHE,key+'.pt.srt');
-  if(fs.existsSync(file)){
+  if(fs.existsSync(file)&&Date.now()-fs.statSync(file).mtimeMs<30*24*3600*1000){
     const cached=fs.readFileSync(file,'utf8');
     if(validSrt(cached))return cached;
     try{fs.unlinkSync(file)}catch(e){}
@@ -348,9 +392,10 @@ async function buildSrt(type,id,extra,key,onSource,candId){
   // Specific candidate chosen by the user from the offered entries.
   if(candId&&candId!=='ia'){
     const entry=subs.find(c=>String(c.id)===String(candId));
-    const t=entry?await fetchSrt(entry,base):null;
+    const mem=validatedText.get(String(candId));
+    const t=(mem&&Date.now()-mem.at<10*60*1000)?mem.text:(entry?await fetchSrt(entry,base):null);
     if(!t)throw new Error('candidato indisponível');
-    const pt=normalizeSrt(t);fs.writeFileSync(file,pt);
+    const pt=cleanSrt(t);writeCache(file,pt);
     console.log('candidato escolhido',candId,id,Date.now()-t0,'ms');
     return pt;
   }
@@ -358,7 +403,7 @@ async function buildSrt(type,id,extra,key,onSource,candId){
     const hit=await bestCandidate(subs,['por','pob'],base,extra,type,id);
     if(hit){
       if(onSource)onSource(true);
-      const pt=normalizeSrt(hit.text);fs.writeFileSync(file,pt);
+      const pt=cleanSrt(hit.text);writeCache(file,pt);
       console.log('portuguesa existente',id,Date.now()-t0,'ms');return pt;
     }
   }
@@ -380,13 +425,18 @@ async function buildSrt(type,id,extra,key,onSource,candId){
   console.log('inglesa obtida',id,Date.now()-t0,'ms, a traduzir');
   const translated=await translateSrt(en,key);
   if(!validSrt(translated))throw new Error('tradução inválida');
-  fs.writeFileSync(file,translated);
+  writeCache(file,translated);
   console.log('pronta',id,Date.now()-t0,'ms');
   return translated;
 }
 function cacheKey(type,id,extra,candId){
   const suffix=extra?'-'+crypto.createHash('sha1').update(extra).digest('hex').slice(0,10):'';
-  return (type+'-'+id).replace(/[^a-zA-Z0-9-]/g,'_')+suffix+(candId?'-c'+String(candId).replace(/[^a-zA-Z0-9]/g,''):'')+'-v4';
+  return (type+'-'+id).replace(/[^a-zA-Z0-9-]/g,'_')+suffix+(candId?'-c'+String(candId).replace(/[^a-zA-Z0-9]/g,''):'')+'-v5';
+}
+const validatedText=new Map();const validatedListCache=new Map(); // candId -> {at,text}, from list validation
+function rememberValidated(v){
+  validatedText.set(String(v.cand.c.id),{at:Date.now(),text:v.text});
+  if(validatedText.size>40)validatedText.delete(validatedText.keys().next().value);
 }
 // In-flight dedupe + prefetch: work starts when the player asks for the
 // subtitle list, not when the user picks the subtitle.
@@ -428,7 +478,8 @@ const server=http.createServer(async(req,res)=>{
     if(m){
       const type=m[1],id=decodeURIComponent(m[2]),extra=m[3]?decodeURIComponent(m[3]):'';
       if(!ID_RE.test(id))return send(200,'application/json',JSON.stringify({subtitles:[]}));
-      const host=req.headers.host,proto=req.headers['x-forwarded-proto']||'http';
+      const host=/^[a-z0-9.-]+(?::\d+)?$/i.test(req.headers.host||'')?req.headers.host:'localhost';
+      const proto=req.headers['x-forwarded-proto']==='https'?'https':'http';
       const q=extra?'&x='+encodeURIComponent(extra):'';
       const entry=(candId,label)=>({id:'legendas-ia-'+label,
         url:`${proto}://${host}/srt/${type}/${encodeURIComponent(id)}.srt?cand=${encodeURIComponent(candId)}${q}`,
@@ -437,14 +488,28 @@ const server=http.createServer(async(req,res)=>{
       // OpenSubtitles: if the top pick is off for this release, the user
       // switches entry instead of being stuck with one wrong subtitle.
       const subs=await osList(type,id,extra);
-      const ranked=rankedCandidates(subs,['por','pob'],extra,type,id).slice(0,4);
-      const hasEn=rankedCandidates(subs,['en'],extra,type,id).length>0;
-      if(!ranked.length&&!hasEn)
+      const base=(process.env.OPENSUBTITLES_ADDON||'https://opensubtitles-v3.strem.io').replace(/\/$/,'');
+      // Validate downloads before offering entries: no ghost/forced/dead
+      // subtitles in the list. Parallel, so this adds ~1s, and the top
+      // file is then cached for instant playback.
+      const vKey=type+'|'+id+'|'+extra;
+      let cachedV=validatedListCache.get(vKey);
+      if(cachedV&&Date.now()-cachedV.at>10*60*1000){validatedListCache.delete(vKey);cachedV=null}
+      const [validated,enValidated]=cachedV?[cachedV.validated,cachedV.enValidated]:await Promise.all([
+        validatedCandidates(subs,['por','pob'],base,extra,type,id,4),
+        validatedCandidates(subs,['en'],base,extra,type,id,1)]);
+      if(!cachedV){
+        validatedListCache.set(vKey,{at:Date.now(),validated,enValidated});
+        if(validatedListCache.size>20)validatedListCache.delete(validatedListCache.keys().next().value);
+        validated.forEach(rememberValidated);enValidated.forEach(rememberValidated);
+      }
+      const hasEn=enValidated.length>0;
+      if(!validated.length&&!hasEn)
         return send(200,'application/json',JSON.stringify({subtitles:[]}));
-      const entries=ranked.map((r,i)=>entry(r.c.id,'pt'+(i+1)));
+      const entries=validated.map((v,i)=>entry(v.cand.c.id,'pt'+(i+1)));
       if(hasEn)entries.push(entry('ia','ia'));
       // Prefetch only the top entry (best PT, else the IA translation).
-      if(entries.length)getSrt(type,id,extra,ranked.length?String(ranked[0].c.id):'ia');
+      if(entries.length)getSrt(type,id,extra,validated.length?String(validated[0].cand.c.id):'ia');
       return send(200,'application/json',JSON.stringify({subtitles:entries}));
     }
     m=url.pathname.match(/^\/srt\/(movie|series)\/([^/]+)\.srt$/);
@@ -464,4 +529,4 @@ const server=http.createServer(async(req,res)=>{
   }
 });
 if(require.main===module)server.listen(PORT,()=>console.log('Legendas Português por IA v'+manifest.version,'on',PORT));
-module.exports={scoreCandidate,rankedCandidates,plausibleSrt,srtStats,extraParams,manifest};
+module.exports={scoreCandidate,rankedCandidates,plausibleSrt,srtStats,contentScore,cleanSrt,parse,validSrt,extraParams,manifest};
