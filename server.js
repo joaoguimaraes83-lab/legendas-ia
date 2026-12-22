@@ -1,5 +1,5 @@
-// Legendas Português por IA v0.5.5 - Stremio/Nuvio addon (no dependencies, Node 18+)
-// v0.5.5: validation traffic cut drastically (small batches, stop as soon
+// Legendas Português por IA v0.5.6 - Stremio/Nuvio addon (no dependencies, Node 18+)
+// v0.5.6: validation traffic cut drastically (small batches, stop as soon
 // as enough good entries, no mass retries; EN is only downloaded/validated
 // when there is no usable PT, but with usable PT the IA entry is still
 // offered from the best-ranked EN candidate, unvalidated, so the user can
@@ -15,12 +15,12 @@ const PORT=process.env.PORT||7000, CACHE=path.join(__dirname,'cache');
 const CONCURRENCY=Math.max(1,Math.min(4,+process.env.TRANSLATE_CONCURRENCY||2));
 const CHUNK=100;
 fs.mkdirSync(CACHE,{recursive:true});
-const manifest={id:'org.legendas.ia',version:'0.5.5',name:'Legendas Português por IA',
+const manifest={id:'org.legendas.ia',version:'0.5.6',name:'Legendas Português por IA',
   description:'Legenda portuguesa existente ou tradução IA do inglês para português europeu',
   resources:[{name:'subtitles',types:['movie','series'],idPrefixes:['tt']}],
   types:['movie','series'],idPrefixes:['tt'],catalogs:[],behaviorHints:{configurable:false}};
 const sleep=ms=>new Promise(r=>setTimeout(r,ms));
-const UA='Mozilla/5.0 (compatible; LegendasPortuguesIA/0.5.5)';
+const UA='Mozilla/5.0 (compatible; LegendasPortuguesIA/0.5.6)';
 async function fetchT(url,opts={},ms=12000){
   const c=new AbortController(),t=setTimeout(()=>c.abort(),ms);
   if(t.unref)t.unref(); // deadline covers body too, not just headers
@@ -357,7 +357,7 @@ async function validatedCandidates(subs,langs,baseUrl,extra,type,id,limit=4){
   empty.rankedCount=ranked.length;empty.rankedCandidates=ranked;
   empty.downloadedIds=new Set();
   if(!ranked.length)return empty;
-  // v0.5.5 traffic discipline. The old scan downloaded 16 PT + 8 EN in
+  // v0.5.6 traffic discipline. The old scan downloaded 16 PT + 8 EN in
   // parallel with up to 2 retry rounds per failure: dozens of requests
   // per list, which tripped OpenSubtitles' rate limit by itself, and
   // then every validation failed and the list came back empty even
@@ -500,6 +500,60 @@ async function fetchSrtInner(entry,baseUrl,signal){
     return {text:validSrt(t)?t:null,status:s.status};
   }catch(e){return {text:null,status:0}}
 }
+
+// Pick-path download with retry/backoff on throttling (403/429/5xx/
+// network). Validation deliberately does not retry (traffic), but when
+// the user actually picks an entry, giving up on the first 403 was the
+// live bug: offered pt1-pt3 all returned 500 "sem legenda".
+async function fetchSrtRetry(entry,baseUrl){
+  let wait=1200;
+  for(let attempt=0;attempt<4;attempt++){
+    const {text,status}=await fetchSrtDetailed(entry,baseUrl);
+    if(text)return text;
+    if(!(status===403||status===429||status>=500||status===0))return null;
+    if(attempt<3){console.log('download legenda',entry.id,'status',status,'retry em',wait,'ms');await sleep(wait);wait*=2}
+  }
+  return null;
+}
+function textFromMemory(candId){
+  const mem=validatedText.get(String(candId));
+  if(mem&&Date.now()-mem.at<30*60*1000)return mem;
+  for(const v of validatedListCache.values()){
+    for(const list of [v.validated,v.enValidated])
+      for(const x of list||[])if(String(x.cand.c.id)===String(candId))
+        return {at:v.at,text:x.text,lang:x.cand.lang};
+  }
+  return null;
+}
+// Fallback across ranked candidates: memory/disk first (zero traffic),
+// then sequential downloads with retry. A plausible complete file wins
+// immediately; a merely valid one is kept as backup while a few more
+// are tried. Never returns null while any candidate downloads.
+async function fallbackRanked(subs,langs,base,extra,type,id,excludeId){
+  const ranked=rankedCandidates(subs,langs,extra,type,id);
+  let backup=null,tried=0;
+  for(const r of ranked){
+    if(tried>=8)break;
+    const cid=String(r.c.id);
+    if(excludeId&&cid===String(excludeId))continue;
+    const mem=textFromMemory(cid);
+    let text=(mem&&((langs.includes('en')&&mem.lang==='en')||(!langs.includes('en')&&mem.lang!=='en')))?mem.text:null;
+    if(!text){
+      // Disk cache written during list validation for offered entries.
+      const f=path.join(CACHE,cacheKey(type,id,extra,cid)+'.pt.srt');
+      if(!langs.includes('en')&&fs.existsSync(f)){
+        const c=fs.readFileSync(f,'utf8');if(validSrt(c))return {text:c,cand:r,fromDisk:true};
+      }
+      tried++;
+      text=await fetchSrtRetry(r.c,base);
+    }
+    if(!text)continue;
+    if(plausibleSrt(text,type))return {text,cand:r};
+    if(!backup)backup={text,cand:r};
+    if(tried>=4&&backup)break;
+  }
+  return backup;
+}
 function writeCache(file,text){
   const tmp=file+'.'+process.pid+'.tmp';
   fs.writeFileSync(tmp,text);fs.renameSync(tmp,file);
@@ -517,8 +571,8 @@ async function buildSrt(type,id,extra,key,onSource,candId){
   // Specific candidate chosen by the user from the offered entries.
   if(candId&&!String(candId).startsWith('ia')){
     const entry=subs.find(c=>String(c.id)===String(candId)&&['por','pob'].includes(String(c.lang||'').toLowerCase()));
-    const mem=validatedText.get(String(candId));
-    const t=(mem&&mem.lang!=='en'&&Date.now()-mem.at<10*60*1000)?mem.text:(entry?await fetchSrt(entry,base):null);
+    const mem=textFromMemory(candId);
+    const t=(mem&&mem.lang!=='en')?mem.text:(entry?await fetchSrtRetry(entry,base):null);
     if(t){
       const pt=cleanSrt(t);writeCache(file,pt);
       console.log('candidato escolhido',candId,id,Date.now()-t0,'ms');
@@ -530,12 +584,12 @@ async function buildSrt(type,id,extra,key,onSource,candId){
   if(candId&&String(candId).startsWith('ia:')){
     const enId=String(candId).slice(3);
     const entry=subs.find(c=>String(c.id)===enId&&['en','eng'].includes(String(c.lang||'').toLowerCase()));
-    const mem=validatedText.get(enId);
-    enFromCand=(mem&&mem.lang==='en'&&Date.now()-mem.at<10*60*1000)?mem.text:(entry?await fetchSrt(entry,base):null);
+    const mem=textFromMemory(enId);
+    enFromCand=(mem&&mem.lang==='en')?mem.text:(entry?await fetchSrtRetry(entry,base):null);
     if(!enFromCand)console.log('candidato IA caducou, a tentar portuguesa',candId,id);
   }
   if(!enFromCand){
-    const hit=await bestCandidate(subs,['por','pob'],base,extra,type,id);
+    const hit=await fallbackRanked(subs,['por','pob'],base,extra,type,id,candId&&!String(candId).startsWith('ia')?candId:null);
     if(hit){
       if(onSource)onSource(true);
       const pt=cleanSrt(hit.text);writeCache(file,pt);
@@ -553,7 +607,7 @@ async function buildSrt(type,id,extra,key,onSource,candId){
   }
   if(!en)en=enFromCand;
   if(!en){
-    const hit=await bestCandidate(subs,['en'],base,extra,type,id);
+    const hit=await fallbackRanked(subs,['en'],base,extra,type,id,null);
     if(hit)en=hit.text;
   }
   if(!en){if(onSource)onSource(false);throw new Error('sem legenda inglesa nem portuguesa')}
@@ -571,9 +625,17 @@ function cacheKey(type,id,extra,candId){
 }
 const validatedText=new Map();const validatedListCache=new Map(); // candId -> {at,text}, from list validation
 const validatedInflight=new Map(); // concurrent identical list requests share one validation
-function rememberValidated(v){
+function rememberValidated(v,type,id,extra){
   validatedText.set(String(v.cand.c.id),{at:Date.now(),text:v.text,lang:v.cand.lang});
-  if(validatedText.size>20)validatedText.delete(validatedText.keys().next().value);
+  if(validatedText.size>100)validatedText.delete(validatedText.keys().next().value);
+  // Persist every validated PT entry to disk at list time, so picking
+  // pt2/pt3 later never depends on a fresh (rate-limited) download or
+  // on the in-memory map surviving eviction/restart. Live bug v0.5.5:
+  // only pt1 was prefetched; pt1-pt3 picks re-downloaded, hit the
+  // limit, and returned 500.
+  if(type&&v.cand.lang!=='en'){
+    try{writeCache(path.join(CACHE,cacheKey(type,id,extra,String(v.cand.c.id))+'.pt.srt'),cleanSrt(v.text))}catch(e){}
+  }
 }
 // In-flight dedupe + prefetch: work starts when the player asks for the
 // subtitle list, not when the user picks the subtitle.
@@ -668,11 +730,12 @@ const server=http.createServer(async(req,res)=>{
             validatedListCache.set(vKey,{at:Date.now(),validated,enValidated,enRanked});
             if(validatedListCache.size>10)validatedListCache.delete(validatedListCache.keys().next().value);
           }
-          validated.forEach(rememberValidated);
-          if(enValidated)enValidated.forEach(rememberValidated);
+
         }
       }
       const {validated,enValidated,enRanked}=result;
+      validated.forEach(v=>rememberValidated(v,type,id,extra));
+      if(enValidated)enValidated.forEach(v=>rememberValidated(v,type,id,extra));
       const entries=[],offered=new Set();
       for(const v of validated){
         entries.push(entry(v.cand.c.id,'pt'+(entries.length+1)));
