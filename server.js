@@ -1,4 +1,4 @@
-// Legendas Português por IA v0.5.2 - Stremio/Nuvio addon (no dependencies, Node 18+)
+// Legendas Português por IA v0.5.3 - Stremio/Nuvio addon (no dependencies, Node 18+)
 // Existing PT subtitle first; otherwise translate English with Gemini.
 // Env: GEMINI_API_KEY (host panel only). Optional SUBTITLE_SOURCE_URL,
 // OPENSUBTITLES_ADDON, GEMINI_BASE_URL (tests), TRANSLATE_CONCURRENCY.
@@ -7,12 +7,12 @@ const PORT=process.env.PORT||7000, CACHE=path.join(__dirname,'cache');
 const CONCURRENCY=Math.max(1,Math.min(4,+process.env.TRANSLATE_CONCURRENCY||2));
 const CHUNK=100;
 fs.mkdirSync(CACHE,{recursive:true});
-const manifest={id:'org.legendas.ia',version:'0.5.2',name:'Legendas Português por IA',
+const manifest={id:'org.legendas.ia',version:'0.5.3',name:'Legendas Português por IA',
   description:'Legenda portuguesa existente ou tradução IA do inglês para português europeu',
   resources:[{name:'subtitles',types:['movie','series'],idPrefixes:['tt']}],
   types:['movie','series'],idPrefixes:['tt'],catalogs:[],behaviorHints:{configurable:false}};
 const sleep=ms=>new Promise(r=>setTimeout(r,ms));
-const UA='Mozilla/5.0 (compatible; LegendasPortuguesIA/0.5.2)';
+const UA='Mozilla/5.0 (compatible; LegendasPortuguesIA/0.5.3)';
 async function fetchT(url,opts={},ms=12000){
   const c=new AbortController(),t=setTimeout(()=>c.abort(),ms);
   if(t.unref)t.unref(); // deadline covers body too, not just headers
@@ -93,7 +93,7 @@ function parse(srt){
   }).filter(Boolean);
 }
 function validSrt(t){return typeof t==='string'&&parse(t).length>=5}
-const AD_RE=/(opensubtitles|piratatuga|baixar.*legenda|legenda.*baixad|anuncie o seu produto|www\.[a-z0-9-]+\.(net|com|org|pt)\b|https?:\/\/)/i;
+const AD_RE=/(opensubtitles|piratatuga|baixar.*legenda|legenda.*baixad|anuncie o seu produto|www\.\S+|https?:\/\/|\b[a-z0-9-]+\.(tv|net|com|org|pt|info|biz)\b)/i;
 // Rebuild every served PT file: renumber, sort, strip HTML/entities and
 // known ad/credit blocks, repair end<=start, drop exact duplicates.
 // Players are strict; source files often are not.
@@ -141,9 +141,12 @@ async function translateChunk(chunk,depth=0){
 }
 function wrapLine(t){
   if(t.length<=46)return t;
-  const words=t.split(' ');let a='',b='';
-  for(const w of words){if((a+' '+w).trim().length<=44&&!b)a=(a+' '+w).trim();else b=(b+' '+w).trim()}
-  return b?a+'\n'+b:a;
+  const lines=[];let cur='';
+  for(const w of t.split(' ')){
+    if(cur&&(cur+' '+w).length>44){lines.push(cur);cur=w}else cur=cur?cur+' '+w:w;
+  }
+  if(cur)lines.push(cur);
+  return lines.join('\n');
 }
 async function translateSrt(srt,key){
   const blocks=parse(srt).filter(b=>!(AD_RE.test(b[1])&&b[1].length<140)),out=new Array(blocks.length);
@@ -237,7 +240,7 @@ function scoreCandidate(c,extra,type,id){
   // modern source formats sync with modern streams; old rips often don't
   if(/web|bluray|blu ray/i.test(name))score+=30;
   if(/dvdrip|divx|xvid|hdtv/i.test(name))score-=25;
-  if(/\b(cd ?[12]|disc ?[12]|part ?[12]|parte ?[12]|sample)\b/i.test(name))score-=600; // split files
+  if(/\b(cd ?[1-9]|disc ?[1-9]|part ?[1-9]|parte ?[1-9]|[12] ?of ?[234]|[12] ?de ?[234]|sample)\b/i.test(name))score-=600; // split files
   if(/\b(sdh|hi|forced|forcada|cc)\b/i.test(name))score-=250;
   if(/\b(cam|ts|telesync|hdcam|hardcoded|hc)\b/i.test(name))score-=200;
   if(/\b(dual|multi|dublado)\b/i.test(name))score-=40;
@@ -306,13 +309,26 @@ function contentScore(t,type){
 // even when its name hides it (live bug: Shawshank pt1 ended at 71min
 // of a 142min film; Dark Knight pt2-pt4 were halves). Exact-content
 // duplicates are dropped. Batches continue until enough good entries.
+async function mapPool(items,n,fn){
+  const out=new Array(items.length);let next=0;
+  await Promise.all(Array.from({length:Math.min(n,items.length)},async()=>{
+    while(next<items.length){const i=next++;out[i]=await fn(items[i])}
+  }));
+  return out;
+}
 async function validatedCandidates(subs,langs,baseUrl,extra,type,id,limit=4){
   const ranked=rankedCandidates(subs,langs,extra,type,id);
   if(!ranked.length)return [];
   const pool=[];let idx=0;
   while(idx<ranked.length&&idx<24){
     const batch=ranked.slice(idx,idx+(limit>1?16:8));idx+=batch.length;
-    const texts=await Promise.all(batch.map(r=>fetchSrt(r.c,baseUrl)));
+    const texts=await mapPool(batch,4,r=>fetchSrt(r.c,baseUrl));
+    const failed=batch.map((r,i)=>texts[i]?null:i).filter(i=>i!==null);
+    if(failed.length){
+      await sleep(400);
+      const retry=await mapPool(failed,4,i=>fetchSrt(batch[i].c,baseUrl));
+      failed.forEach((bi,k)=>{if(retry[k])texts[bi]=retry[k]});
+    }
     batch.forEach((r,i)=>{if(texts[i])pool.push({text:texts[i],cand:r,
       total:r.score+contentScore(texts[i],type),plausible:plausibleSrt(texts[i],type),
       stats:srtStats(texts[i])})});
@@ -425,7 +441,15 @@ async function buildSrt(type,id,extra,key,onSource,candId){
     }
     console.log('candidato caducou, a usar melhor PT',candId,id); // fall through, never ghost-error
   }
-  if(!candId||!String(candId).startsWith('ia')){
+  let enFromCand=null;
+  if(candId&&String(candId).startsWith('ia:')){
+    const enId=String(candId).slice(3);
+    const entry=subs.find(c=>String(c.id)===enId&&['en','eng'].includes(String(c.lang||'').toLowerCase()));
+    const mem=validatedText.get(enId);
+    enFromCand=(mem&&mem.lang==='en'&&Date.now()-mem.at<10*60*1000)?mem.text:(entry?await fetchSrt(entry,base):null);
+    if(!enFromCand)console.log('candidato IA caducou, a tentar portuguesa',candId,id);
+  }
+  if(!enFromCand){
     const hit=await bestCandidate(subs,['por','pob'],base,extra,type,id);
     if(hit){
       if(onSource)onSource(true);
@@ -442,12 +466,7 @@ async function buildSrt(type,id,extra,key,onSource,candId){
       const t=decodeSrt(Buffer.from(await r.arrayBuffer()),null);
       if(validSrt(t))en=t;}}catch(e){}
   }
-  if(!en&&candId&&String(candId).startsWith('ia:')){
-    const enId=String(candId).slice(3);
-    const entry=subs.find(c=>String(c.id)===enId&&['en','eng'].includes(String(c.lang||'').toLowerCase()));
-    const mem=validatedText.get(enId);
-    en=(mem&&mem.lang==='en'&&Date.now()-mem.at<10*60*1000)?mem.text:(entry?await fetchSrt(entry,base):null);
-  }
+  if(!en)en=enFromCand;
   if(!en){
     const hit=await bestCandidate(subs,['en'],base,extra,type,id);
     if(hit)en=hit.text;
@@ -463,7 +482,7 @@ async function buildSrt(type,id,extra,key,onSource,candId){
 }
 function cacheKey(type,id,extra,candId){
   const suffix=extra?'-'+crypto.createHash('sha1').update(extra).digest('hex').slice(0,10):'';
-  return (type+'-'+id).replace(/[^a-zA-Z0-9-]/g,'_')+suffix+(candId?'-c'+String(candId).replace(/[^a-zA-Z0-9]/g,''):'')+'-v6';
+  return (type+'-'+id).replace(/[^a-zA-Z0-9-]/g,'_')+suffix+(candId?'-c'+String(candId).replace(/[^a-zA-Z0-9]/g,''):'')+'-v7';
 }
 const validatedText=new Map();const validatedListCache=new Map(); // candId -> {at,text}, from list validation
 function rememberValidated(v){
@@ -508,7 +527,9 @@ const server=http.createServer(async(req,res)=>{
     // exact-release matching, but must not pollute the id or the SRT URL.
     let m=url.pathname.match(/^\/subtitles\/(movie|series)\/([^/]+)(?:\/(.+))?\.json$/);
     if(m){
-      const type=m[1],id=decodeURIComponent(m[2]),extra=m[3]||''; // raw extra: values decoded per-component
+      let type=m[1];const id=decodeURIComponent(m[2]);let extra=m[3]||''; // raw extra: values decoded per-component
+      if(extra.length>512)extra='';
+      if(id.includes(':'))type='series';else if(type==='series')type='movie';
       if(!ID_RE.test(id))return send(200,'application/json',JSON.stringify({subtitles:[]}));
       const host=/^[a-z0-9.-]+(?::\d+)?$/i.test(req.headers.host||'')?req.headers.host:'localhost';
       const proto=req.headers['x-forwarded-proto']==='https'?'https':'http';
@@ -546,7 +567,9 @@ const server=http.createServer(async(req,res)=>{
     }
     m=url.pathname.match(/^\/srt\/(movie|series)\/([^/]+)\.srt$/);
     if(m){
-      const type=m[1],id=decodeURIComponent(m[2]),extra=url.searchParams.get('x')||'',cand=url.searchParams.get('cand')||'';
+      let type=m[1];const id=decodeURIComponent(m[2]);let extra=url.searchParams.get('x')||'';const cand=url.searchParams.get('cand')||'';
+      if(extra.length>512)extra='';
+      if(id.includes(':'))type='series';else if(type==='series')type='movie';
       if(!ID_RE.test(id))return send(404,'text/plain','not found');
       const srt=await getSrt(type,id,extra,cand||undefined);
       res.writeHead(200,{'Content-Type':'application/x-subrip; charset=utf-8',...cors,
