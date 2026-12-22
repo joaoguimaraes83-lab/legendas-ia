@@ -1,4 +1,4 @@
-// Legendas Português por IA v0.5.3 - Stremio/Nuvio addon (no dependencies, Node 18+)
+// Legendas Português por IA v0.5.4 - Stremio/Nuvio addon (no dependencies, Node 18+)
 // Existing PT subtitle first; otherwise translate English with Gemini.
 // Env: GEMINI_API_KEY (host panel only). Optional SUBTITLE_SOURCE_URL,
 // OPENSUBTITLES_ADDON, GEMINI_BASE_URL (tests), TRANSLATE_CONCURRENCY.
@@ -7,12 +7,12 @@ const PORT=process.env.PORT||7000, CACHE=path.join(__dirname,'cache');
 const CONCURRENCY=Math.max(1,Math.min(4,+process.env.TRANSLATE_CONCURRENCY||2));
 const CHUNK=100;
 fs.mkdirSync(CACHE,{recursive:true});
-const manifest={id:'org.legendas.ia',version:'0.5.3',name:'Legendas Português por IA',
+const manifest={id:'org.legendas.ia',version:'0.5.4',name:'Legendas Português por IA',
   description:'Legenda portuguesa existente ou tradução IA do inglês para português europeu',
   resources:[{name:'subtitles',types:['movie','series'],idPrefixes:['tt']}],
   types:['movie','series'],idPrefixes:['tt'],catalogs:[],behaviorHints:{configurable:false}};
 const sleep=ms=>new Promise(r=>setTimeout(r,ms));
-const UA='Mozilla/5.0 (compatible; LegendasPortuguesIA/0.5.3)';
+const UA='Mozilla/5.0 (compatible; LegendasPortuguesIA/0.5.4)';
 async function fetchT(url,opts={},ms=12000){
   const c=new AbortController(),t=setTimeout(()=>c.abort(),ms);
   if(t.unref)t.unref(); // deadline covers body too, not just headers
@@ -99,8 +99,10 @@ const AD_RE=/(opensubtitles|piratatuga|baixar.*legenda|legenda.*baixad|anuncie o
 // Players are strict; source files often are not.
 function cleanSrt(t){
   const seen=new Set(),out=[];
-  for(const [timing,text] of parse(t)){
+  for(let [timing,text] of parse(t)){
     if(AD_RE.test(text)&&text.length<140)continue;
+    if(AD_RE.test(text))text=text.replace(/\S*(www\.|https?:\/\/)\S*/gi,'').replace(/\s+/g,' ').trim();
+    if(!text)continue;
     const secs=timingSecs(timing);if(!secs)continue;
     let [a,b]=secs;if(b<=a)b=a+2;
     const key=a.toFixed(3)+'|'+text.toLowerCase();
@@ -185,6 +187,15 @@ async function translateSrt(srt,key){
   try{fs.unlinkSync(progressFile)}catch(e){}
   return out.map(b=>b.join('\n')).join('\n\n')+'\n';
 }
+// Global cap on OpenSubtitles traffic: parallel list requests (player +
+// prefetch) otherwise burst past the rate limit and every download
+// fails at once, which used to surface as an empty/degraded list.
+let osInFlight=0;const osQueue=[];
+async function osSlot(fn){
+  if(osInFlight>=4)await new Promise(r=>osQueue.push(r));
+  osInFlight++;
+  try{return await fn()}finally{osInFlight--;const n=osQueue.shift();if(n)n()}
+}
 async function openSubtitlesList(type,id,extra){
   const base=(process.env.OPENSUBTITLES_ADDON||'https://opensubtitles-v3.strem.io').replace(/\/$/,'');
   const encExtra=extra.split('&').filter(Boolean).map(p=>{const i=p.indexOf('=');
@@ -192,9 +203,17 @@ async function openSubtitlesList(type,id,extra){
     let dv=v;try{dv=decodeURIComponent(v)}catch(e){}
     return encodeURIComponent(k)+'='+encodeURIComponent(dv)}).join('&');
   const url=`${base}/subtitles/${type}/${encodeURIComponent(id)}${extra?'/'+encExtra:''}.json`;
-  const r=await fetchT(url,{headers:{Accept:'application/json'}},15000);
-  if(!r.ok)throw new Error('OpenSubtitles '+r.status);
-  return (await r.json()).subtitles||[];
+  let lastErr;
+  for(let attempt=0;attempt<3;attempt++){
+    try{
+      const r=await osSlot(()=>fetchT(url,{headers:{Accept:'application/json'}},15000));
+      if(r.ok)return (await r.json()).subtitles||[];
+      lastErr=new Error('OpenSubtitles '+r.status);
+      if(r.status!==403&&r.status!==429&&r.status<500)break;
+    }catch(e){lastErr=e}
+    if(attempt<2)await sleep(800*(attempt+1)*(attempt+1));
+  }
+  throw lastErr;
 }
 
 // --- Sync scoring -------------------------------------------------------
@@ -319,16 +338,18 @@ async function mapPool(items,n,fn){
 async function validatedCandidates(subs,langs,baseUrl,extra,type,id,limit=4){
   const ranked=rankedCandidates(subs,langs,extra,type,id);
   if(!ranked.length)return [];
-  const pool=[];let idx=0;
+  const pool=[];let idx=0,degraded=false;
   while(idx<ranked.length&&idx<24){
     const batch=ranked.slice(idx,idx+(limit>1?16:8));idx+=batch.length;
     const texts=await mapPool(batch,4,r=>fetchSrt(r.c,baseUrl));
-    const failed=batch.map((r,i)=>texts[i]?null:i).filter(i=>i!==null);
-    if(failed.length){
-      await sleep(400);
+    let failed=batch.map((r,i)=>texts[i]?null:i).filter(i=>i!==null);
+    for(let round=0;round<2&&failed.length;round++){
+      await sleep(round?1800:600);
       const retry=await mapPool(failed,4,i=>fetchSrt(batch[i].c,baseUrl));
       failed.forEach((bi,k)=>{if(retry[k])texts[bi]=retry[k]});
+      failed=failed.filter(i=>!texts[i]);
     }
+    if(failed.length)degraded=true;
     batch.forEach((r,i)=>{if(texts[i])pool.push({text:texts[i],cand:r,
       total:r.score+contentScore(texts[i],type),plausible:plausibleSrt(texts[i],type),
       stats:srtStats(texts[i])})});
@@ -344,13 +365,21 @@ async function validatedCandidates(subs,langs,baseUrl,extra,type,id,limit=4){
     if(seen.has(h))continue;seen.add(h);out.push(x);
     if(out.length>=limit)break;
   }
+  out.degraded=degraded&&out.length<Math.min(limit,ranked.length);
+  out.rankedCount=ranked.length;
   return out;
 }
 function completeOnly(pool){
   const plaus=pool.filter(x=>x.plausible&&x.stats);
   if(!plaus.length)return [];
   const maxLast=Math.max(...plaus.map(x=>x.stats.last));
-  return plaus.filter(x=>x.stats.last>=maxLast*0.8&&x.stats.first<=maxLast*0.15);
+  const complete=plaus.filter(x=>x.stats.last>=maxLast*0.8&&x.stats.first<=maxLast*0.15);
+  // A file spanning the whole episode at half the dialogue density of
+  // the others is forced/sparse (live: Grey's S10E1 pt4, 734 blocks vs
+  // 1485 over the same 85min) - drop it when denser alternatives exist.
+  const maxPerMin=Math.max(...complete.map(x=>x.stats.perMin),0);
+  const dense=complete.filter(x=>x.stats.perMin>=maxPerMin*0.5);
+  return dense.length?dense:complete;
 }
 async function bestCandidate(subs,langs,baseUrl,extra,type,id){
   const v=await validatedCandidates(subs,langs,baseUrl,extra,type,id,1);
@@ -398,7 +427,8 @@ function decodeSrt(buf,entry){
   }
   return text;
 }
-async function fetchSrt(entry,baseUrl,signal){
+async function fetchSrt(entry,baseUrl,signal){return osSlot(()=>fetchSrtInner(entry,baseUrl,signal))}
+async function fetchSrtInner(entry,baseUrl,signal){
   try{
     const url=new URL(entry.url,baseUrl).toString();
     const s=await fetchT(url,signal?{signal}:{},8000);
@@ -552,8 +582,13 @@ const server=http.createServer(async(req,res)=>{
         validatedCandidates(subs,['por','pob'],base,extra,type,id,4),
         validatedCandidates(subs,['en'],base,extra,type,id,1)]);
       if(!cachedV&&(validated.length||enValidated.length)){
-        validatedListCache.set(vKey,{at:Date.now(),validated,enValidated});
-        if(validatedListCache.size>10)validatedListCache.delete(validatedListCache.keys().next().value);
+        // Never cache a degraded list (downloads failed under rate
+        // limiting): it would serve empty/IA-only for 10 minutes even
+        // though PT exists (live: Grey's S14E1). Next request retries.
+        if(!validated.degraded&&!enValidated.degraded){
+          validatedListCache.set(vKey,{at:Date.now(),validated,enValidated});
+          if(validatedListCache.size>10)validatedListCache.delete(validatedListCache.keys().next().value);
+        }
         validated.forEach(rememberValidated);enValidated.forEach(rememberValidated);
       }
       const hasEn=enValidated.length>0&&Boolean(process.env.GEMINI_API_KEY);
