@@ -1,13 +1,22 @@
-// Legendas Português por IA v0.5.6 - Stremio/Nuvio addon (no dependencies, Node 18+)
-// v0.5.6: validation traffic cut drastically (small batches, stop as soon
-// as enough good entries, no mass retries; EN is only downloaded/validated
-// when there is no usable PT, but with usable PT the IA entry is still
-// offered from the best-ranked EN candidate, unvalidated, so the user can
-// fall back to a translation if every PT is out of sync for their release)
-// and a never-empty fallback: if OpenSubtitles listed PT candidates but
-// validation downloads fail (rate limit), the best-ranked PT entries are
-// still offered and /srt retries the download when the user picks one.
-// Existing PT subtitle first; otherwise translate English with Gemini.
+// Legendas Português por IA v0.5.7 - Stremio/Nuvio addon (no dependencies, Node 18+)
+// v0.5.7 REDESIGN - direct PT URLs, no proxy bottleneck. Live failure of
+// v0.5.6: manifest/list OK but every /srt PT pick timed out >60s. Cause:
+// validation downloads from the single Render IP got it rate-limited by
+// OpenSubtitles (subs5.strem.io), and the pick path then retried downloads
+// across up to 8 candidates with backoff, hanging for minutes. Fix: PT
+// entries in the list now point DIRECTLY at the OpenSubtitles download
+// URL (https://subs5.strem.io/.../file/<id>) - exactly what the official
+// OpenSubtitles addon hands players. The player downloads from
+// Cloudflare, Render downloads nothing for PT, so Render's IP limit can
+// no longer break PT subtitles. Ranking by sync score (hash, filename,
+// fps, rating, split/forced penalties) is kept; content validation is
+// dropped for PT (trade-off: a disguised half/forced file can rank in
+// the top 4, but 4 switchable entries beat a subtitle that never loads).
+// Legacy /srt PT picks (URLs cached by the player) 302-redirect to the
+// direct URL instead of proxy-downloading. Only the IA entry still goes
+// through Render (EN download + Gemini translation), with hard bounds:
+// max 3 EN candidates, 1 retry each, so it fails in seconds, not minutes.
+// List cache: 6h fresh, stale served up to 24h if OpenSubtitles fails.
 // Env: GEMINI_API_KEY (host panel only). Optional SUBTITLE_SOURCE_URL,
 // OPENSUBTITLES_ADDON, GEMINI_BASE_URL (tests), TRANSLATE_CONCURRENCY.
 const http=require('http'),fs=require('fs'),path=require('path'),crypto=require('crypto'),zlib=require('zlib');
@@ -15,12 +24,12 @@ const PORT=process.env.PORT||7000, CACHE=path.join(__dirname,'cache');
 const CONCURRENCY=Math.max(1,Math.min(4,+process.env.TRANSLATE_CONCURRENCY||2));
 const CHUNK=100;
 fs.mkdirSync(CACHE,{recursive:true});
-const manifest={id:'org.legendas.ia',version:'0.5.6',name:'Legendas Português por IA',
+const manifest={id:'org.legendas.ia',version:'0.5.7',name:'Legendas Português por IA',
   description:'Legenda portuguesa existente ou tradução IA do inglês para português europeu',
   resources:[{name:'subtitles',types:['movie','series'],idPrefixes:['tt']}],
   types:['movie','series'],idPrefixes:['tt'],catalogs:[],behaviorHints:{configurable:false}};
 const sleep=ms=>new Promise(r=>setTimeout(r,ms));
-const UA='Mozilla/5.0 (compatible; LegendasPortuguesIA/0.5.6)';
+const UA='Mozilla/5.0 (compatible; LegendasPortuguesIA/0.5.7)';
 async function fetchT(url,opts={},ms=12000){
   const c=new AbortController(),t=setTimeout(()=>c.abort(),ms);
   if(t.unref)t.unref(); // deadline covers body too, not just headers
@@ -432,17 +441,21 @@ async function bestCandidate(subs,langs,baseUrl,extra,type,id){
     v[0].cand.why.join(','),v[0].cand.c.movieReleaseName||'');
   return v[0]||null;
 }
-// Cache the OpenSubtitles list briefly: list endpoint and /srt share it.
-// Concurrent identical requests (player + prefetch) share one fetch.
+// Cache the OpenSubtitles list for 6h (subtitle catalogues barely
+// change; every avoided list fetch is traffic Render's IP does not
+// spend). Stale entries are kept up to 24h and served if a refresh
+// fails, so a throttled list endpoint degrades to yesterday's list
+// instead of an empty one. Concurrent identical requests share one fetch.
+const LIST_TTL=6*3600*1000,LIST_STALE=24*3600*1000;
 const listCache=new Map(),listInflight=new Map();
 async function osList(type,id,extra){
   const k=type+'|'+id+'|'+extra,hit=listCache.get(k);
-  if(hit&&Date.now()-hit.at<10*60*1000)return hit.subs;
+  if(hit&&Date.now()-hit.at<LIST_TTL)return hit.subs;
   if(!listInflight.has(k))
-    listInflight.set(k,osListInner(type,id,extra,k).finally(()=>listInflight.delete(k)));
+    listInflight.set(k,osListInner(type,id,extra,k,hit).finally(()=>listInflight.delete(k)));
   return listInflight.get(k);
 }
-async function osListInner(type,id,extra,k){
+async function osListInner(type,id,extra,k,stale){
   // With a videoHash, OpenSubtitles returns a short hash-filtered list;
   // merge it with the plain list so scoring still sees every candidate,
   // while hash matches (m!=='i') win through their score bonus.
@@ -456,9 +469,20 @@ async function osListInner(type,id,extra,k){
   }else{
     try{subs=await openSubtitlesList(type,id,'')}catch(e){console.log('lista falhou',e.message)}
   }
-  if(subs.length)listCache.set(k,{at:Date.now(),subs}); // never cache a transient empty failure
-  if(listCache.size>30)listCache.delete(listCache.keys().next().value);
-  return subs;
+  if(subs.length){
+    listCache.set(k,{at:Date.now(),subs});
+    if(listCache.size>50)listCache.delete(listCache.keys().next().value);
+    return subs;
+  }
+  // Refresh failed/empty: serve stale (up to 24h) rather than nothing,
+  // and back the timestamp off so the next retry is in ~10min, not on
+  // every player request against a throttled endpoint.
+  if(stale&&Date.now()-stale.at<LIST_STALE){
+    stale.at=Date.now()-LIST_TTL+10*60*1000;
+    console.log('lista stale servida',id);
+    return stale.subs;
+  }
+  return subs; // genuinely empty: never cached, next request retries
 }
 function decodeSrt(buf,entry){
   // OpenSubtitles declares the original encoding (often CP1252) but the
@@ -486,7 +510,7 @@ async function fetchSrt(entry,baseUrl,signal){return (await fetchSrtDetailed(ent
 async function fetchSrtInner(entry,baseUrl,signal){
   try{
     const url=new URL(entry.url,baseUrl).toString();
-    const s=await fetchT(url,signal?{signal}:{},8000);
+    const s=await fetchT(url,signal?{signal}:{},6000);
     if(!s.ok||!s.body)return {text:null,status:s.status};
     const chunks=[];let total=0;
     for await(const chunk of s.body){
@@ -501,27 +525,17 @@ async function fetchSrtInner(entry,baseUrl,signal){
   }catch(e){return {text:null,status:0}}
 }
 
-// Pick-path download with retry/backoff on throttling (403/429/5xx/
-// network). Validation deliberately does not retry (traffic), but when
-// the user actually picks an entry, giving up on the first 403 was the
-// live bug: offered pt1-pt3 all returned 500 "sem legenda".
+// EN download for the IA entry: ONE retry on throttling, hard bound.
+// v0.5.6 retried 4x per candidate across 8 candidates with growing
+// backoff - that is what hung /srt past 60s. Failing in seconds with a
+// clear error beats hanging the player; PT entries no longer come
+// through here at all (direct URLs).
 async function fetchSrtRetry(entry,baseUrl){
-  let wait=1200;
-  for(let attempt=0;attempt<4;attempt++){
+  for(let attempt=0;attempt<2;attempt++){
     const {text,status}=await fetchSrtDetailed(entry,baseUrl);
     if(text)return text;
     if(!(status===403||status===429||status>=500||status===0))return null;
-    if(attempt<3){console.log('download legenda',entry.id,'status',status,'retry em',wait,'ms');await sleep(wait);wait*=2}
-  }
-  return null;
-}
-function textFromMemory(candId){
-  const mem=validatedText.get(String(candId));
-  if(mem&&Date.now()-mem.at<30*60*1000)return mem;
-  for(const v of validatedListCache.values()){
-    for(const list of [v.validated,v.enValidated])
-      for(const x of list||[])if(String(x.cand.c.id)===String(candId))
-        return {at:v.at,text:x.text,lang:x.cand.lang};
+    if(attempt<1){console.log('download legenda',entry.id,'status',status,'retry em 1500 ms');await sleep(1500)}
   }
   return null;
 }
@@ -533,11 +547,10 @@ async function fallbackRanked(subs,langs,base,extra,type,id,excludeId){
   const ranked=rankedCandidates(subs,langs,extra,type,id);
   let backup=null,tried=0;
   for(const r of ranked){
-    if(tried>=8)break;
+    if(tried>=3)break; // hard bound: IA EN fetch must fail fast, not hang
     const cid=String(r.c.id);
     if(excludeId&&cid===String(excludeId))continue;
-    const mem=textFromMemory(cid);
-    let text=(mem&&((langs.includes('en')&&mem.lang==='en')||(!langs.includes('en')&&mem.lang!=='en')))?mem.text:null;
+    let text=null;
     if(!text){
       // Disk cache written during list validation for offered entries.
       const f=path.join(CACHE,cacheKey(type,id,extra,cid)+'.pt.srt');
@@ -550,7 +563,7 @@ async function fallbackRanked(subs,langs,base,extra,type,id,excludeId){
     if(!text)continue;
     if(plausibleSrt(text,type))return {text,cand:r};
     if(!backup)backup={text,cand:r};
-    if(tried>=4&&backup)break;
+    if(tried>=2&&backup)break;
   }
   return backup;
 }
@@ -558,6 +571,10 @@ function writeCache(file,text){
   const tmp=file+'.'+process.pid+'.tmp';
   fs.writeFileSync(tmp,text);fs.renameSync(tmp,file);
 }
+// IA entry only: PT entries are direct OpenSubtitles URLs and never
+// reach this code. Downloads the best EN candidate (bounded: chosen
+// candidate, then up to 3 ranked fallbacks, 1 retry each) and
+// translates with Gemini. Result cached on disk 30 days.
 async function buildSrt(type,id,extra,key,onSource,candId){
   const file=path.join(CACHE,key+'.pt.srt');
   if(fs.existsSync(file)&&Date.now()-fs.statSync(file).mtimeMs<30*24*3600*1000){
@@ -568,36 +585,14 @@ async function buildSrt(type,id,extra,key,onSource,candId){
   const t0=Date.now();
   const base=(process.env.OPENSUBTITLES_ADDON||'https://opensubtitles-v3.strem.io').replace(/\/$/,'');
   const subs=await osList(type,id,extra);
-  // Specific candidate chosen by the user from the offered entries.
-  if(candId&&!String(candId).startsWith('ia')){
-    const entry=subs.find(c=>String(c.id)===String(candId)&&['por','pob'].includes(String(c.lang||'').toLowerCase()));
-    const mem=textFromMemory(candId);
-    const t=(mem&&mem.lang!=='en')?mem.text:(entry?await fetchSrtRetry(entry,base):null);
-    if(t){
-      const pt=cleanSrt(t);writeCache(file,pt);
-      console.log('candidato escolhido',candId,id,Date.now()-t0,'ms');
-      return pt;
-    }
-    console.log('candidato caducou, a usar melhor PT',candId,id); // fall through, never ghost-error
-  }
-  let enFromCand=null;
+  let en=null;
   if(candId&&String(candId).startsWith('ia:')){
     const enId=String(candId).slice(3);
     const entry=subs.find(c=>String(c.id)===enId&&['en','eng'].includes(String(c.lang||'').toLowerCase()));
-    const mem=textFromMemory(enId);
-    enFromCand=(mem&&mem.lang==='en')?mem.text:(entry?await fetchSrtRetry(entry,base):null);
-    if(!enFromCand)console.log('candidato IA caducou, a tentar portuguesa',candId,id);
+    if(entry)en=await fetchSrtRetry(entry,base);
+    if(!en)console.log('candidato IA falhou, a tentar outros EN',candId,id);
   }
-  if(!enFromCand){
-    const hit=await fallbackRanked(subs,['por','pob'],base,extra,type,id,candId&&!String(candId).startsWith('ia')?candId:null);
-    if(hit){
-      if(onSource)onSource(true);
-      const pt=cleanSrt(hit.text);writeCache(file,pt);
-      console.log('portuguesa existente',id,Date.now()-t0,'ms');return pt;
-    }
-  }
-  let en=null;
-  if(process.env.SUBTITLE_SOURCE_URL){
+  if(!en&&process.env.SUBTITLE_SOURCE_URL){
     const [imdb,season,episode]=id.split(':');
     const url=process.env.SUBTITLE_SOURCE_URL.replace('{imdb}',imdb)
       .replace('{season}',season||'').replace('{episode}',episode||'');
@@ -605,12 +600,12 @@ async function buildSrt(type,id,extra,key,onSource,candId){
       const t=decodeSrt(Buffer.from(await r.arrayBuffer()),null);
       if(validSrt(t))en=t;}}catch(e){}
   }
-  if(!en)en=enFromCand;
   if(!en){
-    const hit=await fallbackRanked(subs,['en'],base,extra,type,id,null);
+    const chosen=candId&&String(candId).startsWith('ia:')?String(candId).slice(3):null;
+    const hit=await fallbackRanked(subs,['en'],base,extra,type,id,chosen);
     if(hit)en=hit.text;
   }
-  if(!en){if(onSource)onSource(false);throw new Error('sem legenda inglesa nem portuguesa')}
+  if(!en){if(onSource)onSource(false);throw new Error('sem legenda inglesa para traduzir')}
   if(onSource)onSource(true);
   console.log('inglesa obtida',id,Date.now()-t0,'ms, a traduzir');
   const translated=await translateSrt(en,key);
@@ -623,22 +618,7 @@ function cacheKey(type,id,extra,candId){
   const suffix=extra?'-'+crypto.createHash('sha1').update(extra).digest('hex').slice(0,10):'';
   return (type+'-'+id).replace(/[^a-zA-Z0-9-]/g,'_')+suffix+(candId?'-c'+String(candId).replace(/[^a-zA-Z0-9]/g,''):'')+'-v7';
 }
-const validatedText=new Map();const validatedListCache=new Map(); // candId -> {at,text}, from list validation
-const validatedInflight=new Map(); // concurrent identical list requests share one validation
-function rememberValidated(v,type,id,extra){
-  validatedText.set(String(v.cand.c.id),{at:Date.now(),text:v.text,lang:v.cand.lang});
-  if(validatedText.size>100)validatedText.delete(validatedText.keys().next().value);
-  // Persist every validated PT entry to disk at list time, so picking
-  // pt2/pt3 later never depends on a fresh (rate-limited) download or
-  // on the in-memory map surviving eviction/restart. Live bug v0.5.5:
-  // only pt1 was prefetched; pt1-pt3 picks re-downloaded, hit the
-  // limit, and returned 500.
-  if(type&&v.cand.lang!=='en'){
-    try{writeCache(path.join(CACHE,cacheKey(type,id,extra,String(v.cand.c.id))+'.pt.srt'),cleanSrt(v.text))}catch(e){}
-  }
-}
-// In-flight dedupe + prefetch: work starts when the player asks for the
-// subtitle list, not when the user picks the subtitle.
+// In-flight dedupe for IA translations (concurrent picks share one).
 const inflight=new Map();
 function getSrt(type,id,extra,candId){
   const key=cacheKey(type,id,extra,candId);
@@ -650,6 +630,21 @@ function getSrt(type,id,extra,candId){
     inflight.set(key,p);
   }
   return inflight.get(key);
+}
+// Only hand out direct URLs on known OpenSubtitles/Stremio hosts
+// (https). Anything else in the list payload is ignored, never proxied.
+function directSubUrl(c){
+  try{
+    const u=new URL(c.url);
+    // Test mocks point OPENSUBTITLES_ADDON at a local origin; accept
+    // candidate URLs on that same origin (never set in production).
+    if(process.env.OPENSUBTITLES_ADDON){
+      try{if(u.origin===new URL(process.env.OPENSUBTITLES_ADDON).origin)return u.toString()}catch(e){}
+    }
+    if(u.protocol!=='https:')return null;
+    if(!/(^|\.)strem\.io$/i.test(u.hostname)&&!/(^|\.)opensubtitles\.org$/i.test(u.hostname))return null;
+    return u.toString();
+  }catch(e){return null}
 }
 const ID_RE=/^tt\d+(?::\d+:\d+)?$/;
 const server=http.createServer(async(req,res)=>{
@@ -682,109 +677,34 @@ const server=http.createServer(async(req,res)=>{
       const host=/^[a-z0-9.-]+(?::\d+)?$/i.test(req.headers.host||'')?req.headers.host:'localhost';
       const proto=req.headers['x-forwarded-proto']==='https'?'https':'http';
       const q=extra?'&x='+encodeURIComponent(extra):'';
-      const entry=(candId,label)=>({id:'legendas-ia-'+label,
+      const iaEntry=(candId)=>({id:'legendas-ia-ia',
         url:`${proto}://${host}/srt/${type}/${encodeURIComponent(id)}.srt?cand=${encodeURIComponent(candId)}${q}`,
         lang:'por'});
-      // Rank PT candidates by sync score and offer the best few, like
-      // OpenSubtitles: if the top pick is off for this release, the user
-      // switches entry instead of being stuck with one wrong subtitle.
+      // Rank PT candidates by sync score (hash/filename/fps/rating,
+      // split/forced penalties) and offer the best 4 as DIRECT
+      // OpenSubtitles URLs. The player downloads from subs5.strem.io
+      // (Cloudflare, CORS *, UTF-8 SRT) - the same URLs the official
+      // OpenSubtitles addon returns. Render downloads nothing here:
+      // no validation traffic, so its IP rate limit cannot break PT.
       const subs=await osList(type,id,extra);
-      const base=(process.env.OPENSUBTITLES_ADDON||'https://opensubtitles-v3.strem.io').replace(/\/$/,'');
-      // Validate a few downloads before offering entries (no ghost/
-      // forced/dead subtitles when validation can run), but keep the
-      // traffic tiny and sequential: PT first, and English is only
-      // downloaded/validated when there is no usable PT at all.
-      // Validating EN in parallel on every request was half the
-      // rate-limit problem. With usable PT the IA entry is still
-      // offered (the PT files may all be out of sync for this release),
-      // but from ranking alone: zero EN traffic in this request, no
-      // prefetch, and /srt downloads/validates the EN file only if
-      // the user actually picks the IA entry.
-      const vKey=type+'|'+id+'|'+extra;
-      let cachedV=validatedListCache.get(vKey);
-      if(cachedV&&Date.now()-cachedV.at>10*60*1000){validatedListCache.delete(vKey);cachedV=null}
-      const validateList=async()=>{
-        const validated=await validatedCandidates(subs,['por','pob'],base,extra,type,id,4);
-        // Usable PT = a validated good entry, or PT candidates exist
-        // but every validation download failed (throttled): those are
-        // offered by ranking below, so EN traffic would be wasted.
-        const usablePt=validated.hasGood||(validated.rankedCount>0&&validated.length===0);
-        const enValidated=usablePt?null
-          :await validatedCandidates(subs,['en'],base,extra,type,id,1);
-        // Ranking only (pure metadata scoring, no network): the best EN
-        // candidate backs the IA entry offered alongside usable PT.
-        const enRanked=usablePt?rankedCandidates(subs,['en'],extra,type,id):[];
-        return {validated,enValidated,enRanked};
-      };
-      let result=cachedV;
-      if(!result){
-        if(!validatedInflight.has(vKey))
-          validatedInflight.set(vKey,validateList().finally(()=>validatedInflight.delete(vKey)));
-        result=await validatedInflight.get(vKey);
-        const {validated,enValidated,enRanked}=result;
-        if(validated.length||(enValidated&&enValidated.length)){
-          // Never cache a degraded list (downloads failed under rate
-          // limiting): it would serve a fallback/IA-only list for 10
-          // minutes even though PT exists. Next request retries.
-          if(!validated.degraded&&!(enValidated&&enValidated.degraded)){
-            validatedListCache.set(vKey,{at:Date.now(),validated,enValidated,enRanked});
-            if(validatedListCache.size>10)validatedListCache.delete(validatedListCache.keys().next().value);
-          }
-
-        }
+      const ptRanked=rankedCandidates(subs,['por','pob'],extra,type,id);
+      const entries=[];
+      for(const r of ptRanked){
+        if(entries.length>=4)break;
+        const direct=directSubUrl(r.c);
+        if(!direct)continue;
+        entries.push({id:'legendas-ia-pt'+(entries.length+1),url:direct,lang:'por'});
       }
-      const {validated,enValidated,enRanked}=result;
-      validated.forEach(v=>rememberValidated(v,type,id,extra));
-      if(enValidated)enValidated.forEach(v=>rememberValidated(v,type,id,extra));
-      const entries=[],offered=new Set();
-      for(const v of validated){
-        entries.push(entry(v.cand.c.id,'pt'+(entries.length+1)));
-        offered.add(String(v.cand.c.id));
-      }
-      // Never-empty fallback: PT candidates exist but validation could
-      // not prove them (downloads failed). Offer the best-ranked ones
-      // anyway, skipping any already downloaded and rejected as
-      // forced/incomplete; /srt retries the download on pick and
-      // falls through to the next candidate if it still fails. Only a
-      // title with no PT and no EN candidates returns an empty list.
-      let fallbackCount=0;
-      if(validated.degraded){
-        for(const r of validated.rankedCandidates||[]){
-          if(entries.length>=4)break;
-          const cid=String(r.c.id);
-          if(offered.has(cid)||validated.downloadedIds.has(cid))continue;
-          entries.push(entry(r.c.id,'pt'+(entries.length+1)));
-          offered.add(cid);fallbackCount++;
-        }
-      }
-      let iaCandId=null,iaFallback=false;
+      // IA entry from the best-ranked EN candidate (ranking only, zero
+      // EN traffic now). Translation starts only if the user picks it.
+      let iaCandId=null;
       if(process.env.GEMINI_API_KEY){
-        if(enValidated){
-          if(enValidated.length)iaCandId='ia:'+enValidated[0].cand.c.id;
-          else if(enValidated.rankedCount>0&&enValidated.rankedCandidates.length){
-            iaCandId='ia:'+enValidated.rankedCandidates[0].c.id;iaFallback=true;
-          }
-        }else if(enRanked&&enRanked.length){
-          // Usable PT exists: IA from the best-ranked EN candidate,
-          // NOT downloaded/validated in this request. iaFallback=true
-          // also blocks prefetch below; translation starts only when
-          // the user picks this entry and /srt fetches the EN file.
-          iaCandId='ia:'+enRanked[0].c.id;iaFallback=true;
-        }
+        const enRanked=rankedCandidates(subs,['en'],extra,type,id);
+        if(enRanked.length)iaCandId='ia:'+enRanked[0].c.id;
       }
-      if(iaCandId)entries.push(entry(iaCandId,'ia'));
-      console.log('lista',id,'entradas',entries.length,'pt-validadas',validated.length,
-        'pt-fallback',fallbackCount,'ia',iaCandId?(iaFallback?'ranking/fallback':'sim'):'não');
-      if(!entries.length)
-        return send(200,'application/json',JSON.stringify({subtitles:[]}));
-      // Prefetch only when the top file is already in memory from
-      // validation (zero extra OpenSubtitles traffic), or the IA
-      // translation whose English source was validated. A fallback or
-      // ranking-only IA entry is never prefetched: that would hammer
-      // a throttled source, or download/translate English, before the
-      // user even picks a subtitle.
-      if(validated.length)getSrt(type,id,extra,String(validated[0].cand.c.id));
-      else if(iaCandId&&!iaFallback)getSrt(type,id,extra,iaCandId);
+      if(iaCandId)entries.push(iaEntry(iaCandId));
+      console.log('lista',id,'entradas',entries.length,'pt-diretas',
+        entries.length-(iaCandId?1:0),'ia',iaCandId?'sim':'não');
       return send(200,'application/json',JSON.stringify({subtitles:entries}));
     }
     m=url.pathname.match(/^\/srt\/(movie|series)\/([^/]+)\.srt$/);
@@ -793,11 +713,38 @@ const server=http.createServer(async(req,res)=>{
       if(extra.length>512)extra='';
       if(id.includes(':'))type='series';else if(type==='series')type='movie';
       if(!ID_RE.test(id))return send(404,'text/plain','not found');
-      const srt=await getSrt(type,id,extra,cand||undefined);
-      res.writeHead(200,{'Content-Type':'application/x-subrip; charset=utf-8',...cors,
-        'Cache-Control':'public, max-age=86400',
-        'Content-Disposition':'inline; filename="legendas-pt.srt"'});
-      return res.end(req.method==='HEAD'?undefined:srt);
+      if(cand.startsWith('ia:')){
+        const srt=await getSrt(type,id,extra,cand);
+        res.writeHead(200,{'Content-Type':'application/x-subrip; charset=utf-8',...cors,
+          'Cache-Control':'public, max-age=86400',
+          'Content-Disposition':'inline; filename="legendas-pt.srt"'});
+        return res.end(req.method==='HEAD'?undefined:srt);
+      }
+      // Legacy PT pick (player cached a v<=0.5.6 proxy URL) or no cand:
+      // serve a cleaned disk-cached file if one exists, otherwise
+      // 302-redirect to the direct OpenSubtitles URL. NEVER proxy-
+      // download PT here - that retry loop is what timed out live.
+      const file=path.join(CACHE,cacheKey(type,id,extra,cand||undefined)+'.pt.srt');
+      if(cand&&fs.existsSync(file)&&Date.now()-fs.statSync(file).mtimeMs<30*24*3600*1000){
+        const cached=fs.readFileSync(file,'utf8');
+        if(validSrt(cached)){
+          res.writeHead(200,{'Content-Type':'application/x-subrip; charset=utf-8',...cors,
+            'Cache-Control':'public, max-age=86400',
+            'Content-Disposition':'inline; filename="legendas-pt.srt"'});
+          return res.end(req.method==='HEAD'?undefined:cached);
+        }
+      }
+      const subs=await osList(type,id,extra);
+      let target=cand?subs.find(c=>String(c.id)===cand&&['por','pob'].includes(String(c.lang||'').toLowerCase())):null;
+      if(!target){ // expired/unknown cand: best-ranked PT, never a ghost error
+        const ranked=rankedCandidates(subs,['por','pob'],extra,type,id);
+        target=ranked.length?ranked[0].c:null;
+      }
+      const direct=target&&directSubUrl(target);
+      if(!direct)return send(404,'text/plain','sem legenda portuguesa');
+      console.log('srt PT redirect direto',id,'cand',cand||'(melhor)');
+      res.writeHead(302,{Location:direct,...cors,'Cache-Control':'public, max-age=3600'});
+      return res.end();
     }
     send(404,'text/plain','not found');
   }catch(e){
