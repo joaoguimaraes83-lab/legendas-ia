@@ -1,4 +1,12 @@
-// Legendas Português por IA v0.5.4 - Stremio/Nuvio addon (no dependencies, Node 18+)
+// Legendas Português por IA v0.5.5 - Stremio/Nuvio addon (no dependencies, Node 18+)
+// v0.5.5: validation traffic cut drastically (small batches, stop as soon
+// as enough good entries, no mass retries; EN is only downloaded/validated
+// when there is no usable PT, but with usable PT the IA entry is still
+// offered from the best-ranked EN candidate, unvalidated, so the user can
+// fall back to a translation if every PT is out of sync for their release)
+// and a never-empty fallback: if OpenSubtitles listed PT candidates but
+// validation downloads fail (rate limit), the best-ranked PT entries are
+// still offered and /srt retries the download when the user picks one.
 // Existing PT subtitle first; otherwise translate English with Gemini.
 // Env: GEMINI_API_KEY (host panel only). Optional SUBTITLE_SOURCE_URL,
 // OPENSUBTITLES_ADDON, GEMINI_BASE_URL (tests), TRANSLATE_CONCURRENCY.
@@ -7,12 +15,12 @@ const PORT=process.env.PORT||7000, CACHE=path.join(__dirname,'cache');
 const CONCURRENCY=Math.max(1,Math.min(4,+process.env.TRANSLATE_CONCURRENCY||2));
 const CHUNK=100;
 fs.mkdirSync(CACHE,{recursive:true});
-const manifest={id:'org.legendas.ia',version:'0.5.4',name:'Legendas Português por IA',
+const manifest={id:'org.legendas.ia',version:'0.5.5',name:'Legendas Português por IA',
   description:'Legenda portuguesa existente ou tradução IA do inglês para português europeu',
   resources:[{name:'subtitles',types:['movie','series'],idPrefixes:['tt']}],
   types:['movie','series'],idPrefixes:['tt'],catalogs:[],behaviorHints:{configurable:false}};
 const sleep=ms=>new Promise(r=>setTimeout(r,ms));
-const UA='Mozilla/5.0 (compatible; LegendasPortuguesIA/0.5.4)';
+const UA='Mozilla/5.0 (compatible; LegendasPortuguesIA/0.5.5)';
 async function fetchT(url,opts={},ms=12000){
   const c=new AbortController(),t=setTimeout(()=>c.abort(),ms);
   if(t.unref)t.unref(); // deadline covers body too, not just headers
@@ -190,9 +198,10 @@ async function translateSrt(srt,key){
 // Global cap on OpenSubtitles traffic: parallel list requests (player +
 // prefetch) otherwise burst past the rate limit and every download
 // fails at once, which used to surface as an empty/degraded list.
+// Kept at 2 in flight: the count of requests matters, and so does burst.
 let osInFlight=0;const osQueue=[];
 async function osSlot(fn){
-  if(osInFlight>=4)await new Promise(r=>osQueue.push(r));
+  if(osInFlight>=2)await new Promise(r=>osQueue.push(r));
   osInFlight++;
   try{return await fn()}finally{osInFlight--;const n=osQueue.shift();if(n)n()}
 }
@@ -205,13 +214,20 @@ async function openSubtitlesList(type,id,extra){
   const url=`${base}/subtitles/${type}/${encodeURIComponent(id)}${extra?'/'+encExtra:''}.json`;
   let lastErr;
   for(let attempt=0;attempt<3;attempt++){
+    let wait=800*(attempt+1)*(attempt+1);
     try{
       const r=await osSlot(()=>fetchT(url,{headers:{Accept:'application/json'}},15000));
       if(r.ok)return (await r.json()).subtitles||[];
       lastErr=new Error('OpenSubtitles '+r.status);
       if(r.status!==403&&r.status!==429&&r.status<500)break;
+      const ra=r.headers.get('retry-after');
+      if(ra&&!isNaN(+ra))wait=Math.max(wait,+ra*1000);
+      // A long Retry-After means the IP is throttled: retrying inside
+      // this request only deepens the limit. Fail now; the empty result
+      // is never cached, so the player's next request tries again.
+      if(wait>8000)break;
     }catch(e){lastErr=e}
-    if(attempt<2)await sleep(800*(attempt+1)*(attempt+1));
+    if(attempt<2)await sleep(wait);
   }
   throw lastErr;
 }
@@ -337,36 +353,65 @@ async function mapPool(items,n,fn){
 }
 async function validatedCandidates(subs,langs,baseUrl,extra,type,id,limit=4){
   const ranked=rankedCandidates(subs,langs,extra,type,id);
-  if(!ranked.length)return [];
-  const pool=[];let idx=0,degraded=false;
-  while(idx<ranked.length&&idx<24){
-    const batch=ranked.slice(idx,idx+(limit>1?16:8));idx+=batch.length;
-    const texts=await mapPool(batch,4,r=>fetchSrt(r.c,baseUrl));
-    let failed=batch.map((r,i)=>texts[i]?null:i).filter(i=>i!==null);
-    for(let round=0;round<2&&failed.length;round++){
-      await sleep(round?1800:600);
-      const retry=await mapPool(failed,4,i=>fetchSrt(batch[i].c,baseUrl));
-      failed.forEach((bi,k)=>{if(retry[k])texts[bi]=retry[k]});
-      failed=failed.filter(i=>!texts[i]);
-    }
-    if(failed.length)degraded=true;
-    batch.forEach((r,i)=>{if(texts[i])pool.push({text:texts[i],cand:r,
-      total:r.score+contentScore(texts[i],type),plausible:plausibleSrt(texts[i],type),
-      stats:srtStats(texts[i])})});
-    const good=completeOnly(pool);
-    // Scan at least 16 (8 for single) before trusting completeness:
-    // a first batch of only half-files would otherwise look complete.
-    if(good.length>=limit&&idx>=(limit>1?16:8))break;
+  const empty=[];empty.degraded=false;empty.hasGood=false;
+  empty.rankedCount=ranked.length;empty.rankedCandidates=ranked;
+  empty.downloadedIds=new Set();
+  if(!ranked.length)return empty;
+  // v0.5.5 traffic discipline. The old scan downloaded 16 PT + 8 EN in
+  // parallel with up to 2 retry rounds per failure: dozens of requests
+  // per list, which tripped OpenSubtitles' rate limit by itself, and
+  // then every validation failed and the list came back empty even
+  // though PT candidates existed. Now: tiny batches (4 PT / 2 EN),
+  // concurrency 2, NO retries, stop the moment enough distinct good
+  // entries exist, and stop at the first sign of throttling. Typical
+  // cost is 4 downloads for a PT list (was 16 PT + 8 EN before retries).
+  const batchSize=limit>1?4:2, maxScan=limit>1?12:6;
+  const pool=[];let idx=0,failures=0,scanned=0;
+  const hashOf=t=>crypto.createHash('sha1').update(parse(t).map(b=>b.join('|')).join('\n')).digest('hex');
+  while(idx<ranked.length&&idx<maxScan){
+    const batch=ranked.slice(idx,idx+batchSize);idx+=batch.length;scanned+=batch.length;
+    const results=await mapPool(batch,2,r=>fetchSrtDetailed(r.c,baseUrl));
+    let batchFailures=0,throttled=false;
+    batch.forEach((r,i)=>{
+      const {text,status}=results[i];
+      if(text){
+        empty.downloadedIds.add(String(r.c.id));
+        pool.push({text,cand:r,hash:hashOf(text),
+          total:r.score+contentScore(text,type),plausible:plausibleSrt(text,type),
+          stats:srtStats(text)});
+      }else{
+        failures++;batchFailures++;
+        if(status===403||status===429)throttled=true;
+      }
+    });
+    // Enough distinct complete entries: stop, do not download more.
+    // Completeness/density are judged within what was scanned; the
+    // sync score already pushes split/forced files far down the
+    // ranking, so a top batch of only half-files is not a realistic
+    // failure mode worth 12 extra downloads on every request.
+    const goodHashes=new Set(completeOnly(pool).map(x=>x.hash));
+    if(goodHashes.size>=limit)break;
+    // Throttled, or a whole batch failed server-side/network-side:
+    // asking for more candidates only deepens the limit. The caller
+    // falls back to offering the best-ranked entries unvalidated.
+    if(throttled)break;
+    if(batchFailures===batch.length&&results.some(r=>!r.text&&(r.status===0||r.status>=500)))break;
+    // Dead links / invalid content only: try the next small batch.
   }
   const good=completeOnly(pool);
   const seen=new Set(),out=[];
   for(const x of (good.length?good:pool).sort((a,b)=>b.total-a.total)){
-    const h=crypto.createHash('sha1').update(parse(x.text).map(b=>b.join('|')).join('\n')).digest('hex');
-    if(seen.has(h))continue;seen.add(h);out.push(x);
+    if(seen.has(x.hash))continue;seen.add(x.hash);out.push(x);
     if(out.length>=limit)break;
   }
-  out.degraded=degraded&&out.length<Math.min(limit,ranked.length);
+  out.hasGood=good.length>0;
+  out.degraded=failures>0&&out.length<Math.min(limit,ranked.length);
   out.rankedCount=ranked.length;
+  out.rankedCandidates=ranked;
+  out.downloadedIds=empty.downloadedIds;
+  console.log('validação',langs.join('/'),id,'candidatos',ranked.length,
+    'downloads',scanned,'ok',pool.length,'falhas',failures,'boas',out.length,
+    out.degraded?'(degradado)':'');
   return out;
 }
 function completeOnly(pool){
@@ -388,10 +433,16 @@ async function bestCandidate(subs,langs,baseUrl,extra,type,id){
   return v[0]||null;
 }
 // Cache the OpenSubtitles list briefly: list endpoint and /srt share it.
-const listCache=new Map();
+// Concurrent identical requests (player + prefetch) share one fetch.
+const listCache=new Map(),listInflight=new Map();
 async function osList(type,id,extra){
   const k=type+'|'+id+'|'+extra,hit=listCache.get(k);
   if(hit&&Date.now()-hit.at<10*60*1000)return hit.subs;
+  if(!listInflight.has(k))
+    listInflight.set(k,osListInner(type,id,extra,k).finally(()=>listInflight.delete(k)));
+  return listInflight.get(k);
+}
+async function osListInner(type,id,extra,k){
   // With a videoHash, OpenSubtitles returns a short hash-filtered list;
   // merge it with the plain list so scoring still sees every candidate,
   // while hash matches (m!=='i') win through their score bonus.
@@ -427,23 +478,27 @@ function decodeSrt(buf,entry){
   }
   return text;
 }
-async function fetchSrt(entry,baseUrl,signal){return osSlot(()=>fetchSrtInner(entry,baseUrl,signal))}
+// Detailed variant reports the HTTP status so validation can tell a
+// rate limit (403/429/5xx/network: stop asking) from a dead link
+// (404/invalid content: the next candidate may still work).
+async function fetchSrtDetailed(entry,baseUrl,signal){return osSlot(()=>fetchSrtInner(entry,baseUrl,signal))}
+async function fetchSrt(entry,baseUrl,signal){return (await fetchSrtDetailed(entry,baseUrl,signal)).text}
 async function fetchSrtInner(entry,baseUrl,signal){
   try{
     const url=new URL(entry.url,baseUrl).toString();
     const s=await fetchT(url,signal?{signal}:{},8000);
-    if(!s.ok||!s.body)return null;
+    if(!s.ok||!s.body)return {text:null,status:s.status};
     const chunks=[];let total=0;
     for await(const chunk of s.body){
-      total+=chunk.length;if(total>5*1024*1024)return null;
+      total+=chunk.length;if(total>5*1024*1024)return {text:null,status:s.status};
       chunks.push(Buffer.from(chunk));
     }
     let buf=Buffer.concat(chunks);
     if(buf.length>2&&buf[0]===0x1f&&buf[1]===0x8b)buf=zlib.gunzipSync(buf,{maxOutputLength:5*1024*1024});
-    if(buf.length>2&&buf[0]===0x50&&buf[1]===0x4b)return null; // zip, not srt
+    if(buf.length>2&&buf[0]===0x50&&buf[1]===0x4b)return {text:null,status:s.status}; // zip, not srt
     const t=decodeSrt(buf,entry);
-    return validSrt(t)?t:null;
-  }catch(e){return null}
+    return {text:validSrt(t)?t:null,status:s.status};
+  }catch(e){return {text:null,status:0}}
 }
 function writeCache(file,text){
   const tmp=file+'.'+process.pid+'.tmp';
@@ -515,6 +570,7 @@ function cacheKey(type,id,extra,candId){
   return (type+'-'+id).replace(/[^a-zA-Z0-9-]/g,'_')+suffix+(candId?'-c'+String(candId).replace(/[^a-zA-Z0-9]/g,''):'')+'-v7';
 }
 const validatedText=new Map();const validatedListCache=new Map(); // candId -> {at,text}, from list validation
+const validatedInflight=new Map(); // concurrent identical list requests share one validation
 function rememberValidated(v){
   validatedText.set(String(v.cand.c.id),{at:Date.now(),text:v.text,lang:v.cand.lang});
   if(validatedText.size>20)validatedText.delete(validatedText.keys().next().value);
@@ -572,32 +628,100 @@ const server=http.createServer(async(req,res)=>{
       // switches entry instead of being stuck with one wrong subtitle.
       const subs=await osList(type,id,extra);
       const base=(process.env.OPENSUBTITLES_ADDON||'https://opensubtitles-v3.strem.io').replace(/\/$/,'');
-      // Validate downloads before offering entries: no ghost/forced/dead
-      // subtitles in the list. Parallel, so this adds ~1s, and the top
-      // file is then cached for instant playback.
+      // Validate a few downloads before offering entries (no ghost/
+      // forced/dead subtitles when validation can run), but keep the
+      // traffic tiny and sequential: PT first, and English is only
+      // downloaded/validated when there is no usable PT at all.
+      // Validating EN in parallel on every request was half the
+      // rate-limit problem. With usable PT the IA entry is still
+      // offered (the PT files may all be out of sync for this release),
+      // but from ranking alone: zero EN traffic in this request, no
+      // prefetch, and /srt downloads/validates the EN file only if
+      // the user actually picks the IA entry.
       const vKey=type+'|'+id+'|'+extra;
       let cachedV=validatedListCache.get(vKey);
       if(cachedV&&Date.now()-cachedV.at>10*60*1000){validatedListCache.delete(vKey);cachedV=null}
-      const [validated,enValidated]=cachedV?[cachedV.validated,cachedV.enValidated]:await Promise.all([
-        validatedCandidates(subs,['por','pob'],base,extra,type,id,4),
-        validatedCandidates(subs,['en'],base,extra,type,id,1)]);
-      if(!cachedV&&(validated.length||enValidated.length)){
-        // Never cache a degraded list (downloads failed under rate
-        // limiting): it would serve empty/IA-only for 10 minutes even
-        // though PT exists (live: Grey's S14E1). Next request retries.
-        if(!validated.degraded&&!enValidated.degraded){
-          validatedListCache.set(vKey,{at:Date.now(),validated,enValidated});
-          if(validatedListCache.size>10)validatedListCache.delete(validatedListCache.keys().next().value);
+      const validateList=async()=>{
+        const validated=await validatedCandidates(subs,['por','pob'],base,extra,type,id,4);
+        // Usable PT = a validated good entry, or PT candidates exist
+        // but every validation download failed (throttled): those are
+        // offered by ranking below, so EN traffic would be wasted.
+        const usablePt=validated.hasGood||(validated.rankedCount>0&&validated.length===0);
+        const enValidated=usablePt?null
+          :await validatedCandidates(subs,['en'],base,extra,type,id,1);
+        // Ranking only (pure metadata scoring, no network): the best EN
+        // candidate backs the IA entry offered alongside usable PT.
+        const enRanked=usablePt?rankedCandidates(subs,['en'],extra,type,id):[];
+        return {validated,enValidated,enRanked};
+      };
+      let result=cachedV;
+      if(!result){
+        if(!validatedInflight.has(vKey))
+          validatedInflight.set(vKey,validateList().finally(()=>validatedInflight.delete(vKey)));
+        result=await validatedInflight.get(vKey);
+        const {validated,enValidated,enRanked}=result;
+        if(validated.length||(enValidated&&enValidated.length)){
+          // Never cache a degraded list (downloads failed under rate
+          // limiting): it would serve a fallback/IA-only list for 10
+          // minutes even though PT exists. Next request retries.
+          if(!validated.degraded&&!(enValidated&&enValidated.degraded)){
+            validatedListCache.set(vKey,{at:Date.now(),validated,enValidated,enRanked});
+            if(validatedListCache.size>10)validatedListCache.delete(validatedListCache.keys().next().value);
+          }
+          validated.forEach(rememberValidated);
+          if(enValidated)enValidated.forEach(rememberValidated);
         }
-        validated.forEach(rememberValidated);enValidated.forEach(rememberValidated);
       }
-      const hasEn=enValidated.length>0&&Boolean(process.env.GEMINI_API_KEY);
-      if(!validated.length&&!hasEn)
+      const {validated,enValidated,enRanked}=result;
+      const entries=[],offered=new Set();
+      for(const v of validated){
+        entries.push(entry(v.cand.c.id,'pt'+(entries.length+1)));
+        offered.add(String(v.cand.c.id));
+      }
+      // Never-empty fallback: PT candidates exist but validation could
+      // not prove them (downloads failed). Offer the best-ranked ones
+      // anyway, skipping any already downloaded and rejected as
+      // forced/incomplete; /srt retries the download on pick and
+      // falls through to the next candidate if it still fails. Only a
+      // title with no PT and no EN candidates returns an empty list.
+      let fallbackCount=0;
+      if(validated.degraded){
+        for(const r of validated.rankedCandidates||[]){
+          if(entries.length>=4)break;
+          const cid=String(r.c.id);
+          if(offered.has(cid)||validated.downloadedIds.has(cid))continue;
+          entries.push(entry(r.c.id,'pt'+(entries.length+1)));
+          offered.add(cid);fallbackCount++;
+        }
+      }
+      let iaCandId=null,iaFallback=false;
+      if(process.env.GEMINI_API_KEY){
+        if(enValidated){
+          if(enValidated.length)iaCandId='ia:'+enValidated[0].cand.c.id;
+          else if(enValidated.rankedCount>0&&enValidated.rankedCandidates.length){
+            iaCandId='ia:'+enValidated.rankedCandidates[0].c.id;iaFallback=true;
+          }
+        }else if(enRanked&&enRanked.length){
+          // Usable PT exists: IA from the best-ranked EN candidate,
+          // NOT downloaded/validated in this request. iaFallback=true
+          // also blocks prefetch below; translation starts only when
+          // the user picks this entry and /srt fetches the EN file.
+          iaCandId='ia:'+enRanked[0].c.id;iaFallback=true;
+        }
+      }
+      if(iaCandId)entries.push(entry(iaCandId,'ia'));
+      console.log('lista',id,'entradas',entries.length,'pt-validadas',validated.length,
+        'pt-fallback',fallbackCount,'ia',iaCandId?(iaFallback?'ranking/fallback':'sim'):'não');
+      if(!entries.length)
         return send(200,'application/json',JSON.stringify({subtitles:[]}));
-      const entries=validated.map((v,i)=>entry(v.cand.c.id,'pt'+(i+1)));
-      if(hasEn)entries.push(entry('ia:'+enValidated[0].cand.c.id,'ia'));
-      // Prefetch only the top entry (best PT, else the IA translation).
-      if(entries.length)getSrt(type,id,extra,validated.length?String(validated[0].cand.c.id):'ia:'+enValidated[0].cand.c.id);
+      // Prefetch only when the top file is already in memory from
+      // validation (zero extra OpenSubtitles traffic), or the IA
+      // translation whose English source was validated. A fallback or
+      // ranking-only IA entry is never prefetched: that would hammer
+      // a throttled source, or download/translate English, before the
+      // user even picks a subtitle.
+      if(validated.length)getSrt(type,id,extra,String(validated[0].cand.c.id));
+      else if(iaCandId&&!iaFallback)getSrt(type,id,extra,iaCandId);
       return send(200,'application/json',JSON.stringify({subtitles:entries}));
     }
     m=url.pathname.match(/^\/srt\/(movie|series)\/([^/]+)\.srt$/);
@@ -619,4 +743,4 @@ const server=http.createServer(async(req,res)=>{
   }
 });
 if(require.main===module)server.listen(PORT,()=>console.log('Legendas Português por IA v'+manifest.version,'on',PORT));
-module.exports={scoreCandidate,rankedCandidates,plausibleSrt,srtStats,contentScore,cleanSrt,parse,validSrt,extraParams,manifest};
+module.exports={scoreCandidate,rankedCandidates,plausibleSrt,srtStats,contentScore,cleanSrt,parse,validSrt,extraParams,manifest,validatedCandidates,completeOnly};
