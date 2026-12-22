@@ -1,4 +1,4 @@
-// Legendas Português por IA v0.4.2 - Stremio/Nuvio addon (no dependencies, Node 18+)
+// Legendas Português por IA v0.4.3 - Stremio/Nuvio addon (no dependencies, Node 18+)
 // Existing PT subtitle first; otherwise translate English with Gemini.
 // Env: GEMINI_API_KEY (host panel only). Optional SUBTITLE_SOURCE_URL,
 // OPENSUBTITLES_ADDON, GEMINI_BASE_URL (tests), TRANSLATE_CONCURRENCY.
@@ -7,12 +7,12 @@ const PORT=process.env.PORT||7000, CACHE=path.join(__dirname,'cache');
 const CONCURRENCY=Math.max(1,Math.min(4,+process.env.TRANSLATE_CONCURRENCY||2));
 const CHUNK=100;
 fs.mkdirSync(CACHE,{recursive:true});
-const manifest={id:'org.legendas.ia',version:'0.4.2',name:'Legendas Português por IA',
+const manifest={id:'org.legendas.ia',version:'0.4.3',name:'Legendas Português por IA',
   description:'Legenda portuguesa existente ou tradução IA do inglês para português europeu',
   resources:[{name:'subtitles',types:['movie','series'],idPrefixes:['tt']}],
   types:['movie','series'],idPrefixes:['tt'],catalogs:[],behaviorHints:{configurable:false}};
 const sleep=ms=>new Promise(r=>setTimeout(r,ms));
-const UA='Mozilla/5.0 (compatible; LegendasPortuguesIA/0.4.2)';
+const UA='Mozilla/5.0 (compatible; LegendasPortuguesIA/0.4.3)';
 async function fetchT(url,opts={},ms=12000){
   const c=new AbortController(),t=setTimeout(()=>c.abort(),ms);
   const ext=opts.signal;
@@ -42,7 +42,8 @@ async function gemini(prompt){
         lastErr=new Error('Gemini resposta vazia');break;
       }
       const body=await r.text().catch(()=>'');
-      lastErr=new Error('Gemini '+r.status+' '+body.slice(0,200));
+      console.log('Gemini',model,r.status,body.slice(0,200));
+      lastErr=new Error('Gemini '+r.status);
       if(r.status!==429&&r.status<500)break; // try next model on 4xx (e.g. model gone)
       let wait=delay;const ra=r.headers.get('retry-after');
       if(ra&&!isNaN(+ra))wait=Math.max(wait,+ra*1000);
@@ -57,7 +58,19 @@ async function gemini(prompt){
 }
 function cleanText(s){
   return s.replace(/<[^>]+>/g,'').replace(/&nbsp;/gi,' ').replace(/&amp;/gi,'&')
-    .replace(/&quot;/gi,'"').replace(/&#39;|&apos;/gi,"'").replace(/\s+/g,' ').trim();
+    .replace(/&quot;/gi,'"').replace(/&#39;|&apos;/gi,"'").replace(/&#(\d+);/g,(_,n)=>String.fromCodePoint(+n)).replace(/\s+/g,' ').trim();
+}
+const TIMING_RE=/^(\d{1,2}):(\d{2}):(\d{2})[,.](\d{1,3})\s*-->\s*(\d{1,2}):(\d{2}):(\d{2})[,.](\d{1,3})/;
+function normTiming(line){
+  const m=String(line).trim().match(TIMING_RE);if(!m)return String(line).trim();
+  const f=(h,mi,se,ms)=>String(+h).padStart(2,'0')+':'+mi+':'+se+','+ms.padEnd(3,'0');
+  return f(m[1],m[2],m[3],m[4])+' --> '+f(m[5],m[6],m[7],m[8]);
+}
+// Some sources use WebVTT-style dot timings (00:00:01.000); strict SRT
+// players reject those, so normalize timing lines in every served file.
+function normalizeSrt(t){
+  return String(t).replace(/^\uFEFF/,'').split('\n')
+    .map(l=>TIMING_RE.test(l.trim())?normTiming(l):l).join('\n');
 }
 function parse(srt){
   return String(srt).replace(/^\uFEFF/,'').replace(/\r/g,'').trim().split(/\n\s*\n/).map(b=>{
@@ -65,28 +78,45 @@ function parse(srt){
     const ti=l.findIndex(x=>x.includes('-->'));
     if(ti<0||ti>=l.length-1)return null;
     const text=cleanText(l.slice(ti+1).join(' '));
-    return text?[l[ti].trim(),text]:null;
+    return text?[normTiming(l[ti]),text]:null;
   }).filter(Boolean);
 }
-function validSrt(t){return typeof t==='string'&&parse(t).length>=5}
-async function translateChunk(chunk){
-  const numbered=chunk.map((b,j)=>`${j+1}. ${b[1]}`).join('\n');
+function validSrt(t){return typeof t==='string'&&parse(t).filter(b=>TIMING_RE.test(b[0])).length>=5}
+async function translateLines(texts){
+  const numbered=texts.map((t,j)=>`${j+1}. ${t}`).join('\n');
   const reply=await gemini('Translate each numbered subtitle line to European Portuguese (PT-PT), natural spoken style. Reply with the same numbering, one line each, nothing else:\n'+numbered);
   const got={};for(const line of reply.split('\n')){
     const m=line.trim().match(/^(\d+)[.)]\s*(.*)/);if(m&&m[2])got[+m[1]]=m[2].trim()}
-  const lines=chunk.map((b,j)=>got[j+1]||null);
-  const missing=lines.filter(x=>!x).length;
-  if(missing>chunk.length*0.2&&chunk.length>10){
+  return texts.map((_,j)=>got[j+1]||null);
+}
+async function translateChunk(chunk,depth=0){
+  let lines=await translateLines(chunk.map(b=>b[1]));
+  const missing=lines.map((x,j)=>x?null:j).filter(x=>x!==null);
+  if(missing.length&&missing.length<=chunk.length*0.5){
+    // Retry only the missing lines once, instead of recursively
+    // re-translating halves (which burned dozens of Gemini calls).
+    const retry=await translateLines(missing.map(j=>chunk[j][1])).catch(()=>[]);
+    missing.forEach((j,k)=>{if(retry[k])lines[j]=retry[k]});
+  }
+  const still=lines.filter(x=>!x).length;
+  if(still>chunk.length*0.2&&chunk.length>10&&depth<1){
     const half=Math.ceil(chunk.length/2);
-    const a=await translateChunk(chunk.slice(0,half));
-    const b=await translateChunk(chunk.slice(half));
+    const a=await translateChunk(chunk.slice(0,half),depth+1);
+    const b=await translateChunk(chunk.slice(half),depth+1);
     return a.concat(b);
   }
   return lines.map((x,j)=>x||chunk[j][1]);
 }
+function wrapLine(t){
+  if(t.length<=46)return t;
+  const words=t.split(' ');let a='',b='';
+  for(const w of words){if((a+' '+w).trim().length<=44&&!b)a=(a+' '+w).trim();else b=(b+' '+w).trim()}
+  return b?a+'\n'+b:a;
+}
 async function translateSrt(srt,key){
   const blocks=parse(srt),out=new Array(blocks.length);
-  const progressFile=path.join(CACHE,key+'.progress.json');
+  const srcHash=crypto.createHash('sha1').update(srt).digest('hex').slice(0,10);
+  const progressFile=path.join(CACHE,key+'-'+srcHash+'.progress.json');
   let done={};try{done=JSON.parse(fs.readFileSync(progressFile,'utf8'))}catch(e){}
   let writeChain=Promise.resolve();
   const saveProgress=()=>{
@@ -105,7 +135,7 @@ async function translateSrt(srt,key){
       const i=jobs[next++],chunk=blocks.slice(i,i+CHUNK);
       let lines=(done[i]&&done[i].length===chunk.length)?done[i]:await translateChunk(chunk);
       done[i]=lines;saveProgress();
-      chunk.forEach((b,j)=>out[i+j]=[String(i+j+1),b[0],lines[j]]);
+      chunk.forEach((b,j)=>out[i+j]=[String(i+j+1),b[0],wrapLine(lines[j])]);
       finished+=chunk.length;
       console.log('translated',finished,'/',blocks.length);
     }
@@ -117,7 +147,8 @@ async function translateSrt(srt,key){
 }
 async function openSubtitlesList(type,id,extra){
   const base=(process.env.OPENSUBTITLES_ADDON||'https://opensubtitles-v3.strem.io').replace(/\/$/,'');
-  const url=`${base}/subtitles/${type}/${encodeURIComponent(id)}${extra?'/'+extra:''}.json`;
+  const encExtra=extra.split('&').map(p=>p.split('=').map(encodeURIComponent).join('=')).join('&');
+  const url=`${base}/subtitles/${type}/${encodeURIComponent(id)}${extra?'/'+encExtra:''}.json`;
   const r=await fetchT(url,{headers:{Accept:'application/json'}},15000);
   if(!r.ok)throw new Error('OpenSubtitles '+r.status);
   return (await r.json()).subtitles||[];
@@ -145,11 +176,15 @@ async function fetchSrt(entry,baseUrl,signal){
     const url=new URL(entry.url,baseUrl).toString();
     const s=await fetchT(url,signal?{signal}:{},8000);
     if(!s.ok)return null;
-    const t=decodeSrt(Buffer.from(await s.arrayBuffer()),entry);
+    const buf=Buffer.from(await s.arrayBuffer());
+    if(buf.length>5*1024*1024)return null;
+    const t=decodeSrt(buf,entry);
     return validSrt(t)?t:null;
   }catch(e){return null}
 }
-// First valid candidate wins; a slow/dead candidate must not block the rest.
+// Candidates are ranked (hash/exact-release matches first). A lower
+// candidate finishing first may be the wrong release (out of sync), so
+// give the top candidate a grace window before accepting a faster one.
 async function raceLang(subs,langs,baseUrl){
   for(const lang of langs){
     const cands=subs.filter(s=>{
@@ -158,11 +193,13 @@ async function raceLang(subs,langs,baseUrl){
     }).slice(0,5);
     if(!cands.length)continue;
     const controllers=cands.map(()=>new AbortController());
+    const promises=cands.map((c,i)=>fetchSrt(c,baseUrl,controllers[i].signal));
+    const first=await Promise.race([promises[0],sleep(2000).then(()=>undefined)]);
+    if(first){controllers.forEach((x,j)=>{if(j!==0)x.abort()});return first}
     const hit=await new Promise(resolve=>{
-      let pending=cands.length,done=false;
-      cands.forEach((c,i)=>fetchSrt(c,baseUrl,controllers[i].signal).then(t=>{
-        if(done)return;
-        if(t){done=true;controllers.forEach((x,j)=>{if(j!==i)x.abort()});resolve(t)}
+      let pending=promises.length;
+      promises.forEach((pr,i)=>pr.then(t=>{
+        if(t){controllers.forEach((x,j)=>{if(j!==i)x.abort()});resolve(t)}
         else if(--pending===0)resolve(null);
       }));
     });
@@ -170,7 +207,7 @@ async function raceLang(subs,langs,baseUrl){
   }
   return null;
 }
-async function buildSrt(type,id,extra,key){
+async function buildSrt(type,id,extra,key,onSource){
   const file=path.join(CACHE,key+'.pt.srt');
   if(fs.existsSync(file)){
     const cached=fs.readFileSync(file,'utf8');
@@ -181,12 +218,13 @@ async function buildSrt(type,id,extra,key){
   const base=(process.env.OPENSUBTITLES_ADDON||'https://opensubtitles-v3.strem.io').replace(/\/$/,'');
   let subs=[];
   try{subs=await openSubtitlesList(type,id,extra)}
-  catch(e){
-    console.log('lista falhou',e.message);
-    if(extra){try{subs=await openSubtitlesList(type,id,'')}catch(_){}}
-  }
-  const pt=await raceLang(subs,['por','pob'],base);
-  if(pt){fs.writeFileSync(file,pt);
+  catch(e){console.log('lista falhou',e.message)}
+  // An extra (videoHash) list can come back empty while the plain list
+  // has subtitles; fall back instead of failing outright.
+  if(!subs.length&&extra){try{subs=await openSubtitlesList(type,id,'')}catch(_){}}
+  let pt=await raceLang(subs,['por','pob'],base);
+  if(pt&&onSource)onSource(true);
+  if(pt){pt=normalizeSrt(pt);fs.writeFileSync(file,pt);
     console.log('portuguesa existente',id,Date.now()-t0,'ms');return pt;}
   let en=null;
   if(process.env.SUBTITLE_SOURCE_URL){
@@ -198,7 +236,8 @@ async function buildSrt(type,id,extra,key){
       if(validSrt(t))en=t;}}catch(e){}
   }
   if(!en)en=await raceLang(subs,['en'],base);
-  if(!en)throw new Error('sem legenda inglesa nem portuguesa');
+  if(!en){if(onSource)onSource(false);throw new Error('sem legenda inglesa nem portuguesa')}
+  if(onSource)onSource(true);
   console.log('inglesa obtida',id,Date.now()-t0,'ms, a traduzir');
   const translated=await translateSrt(en,key);
   if(!validSrt(translated))throw new Error('tradução inválida');
@@ -208,7 +247,7 @@ async function buildSrt(type,id,extra,key){
 }
 function cacheKey(type,id,extra){
   const suffix=extra?'-'+crypto.createHash('sha1').update(extra).digest('hex').slice(0,10):'';
-  return (type+'-'+id).replace(/[^a-zA-Z0-9-]/g,'_')+suffix;
+  return (type+'-'+id).replace(/[^a-zA-Z0-9-]/g,'_')+suffix+'-v3';
 }
 // In-flight dedupe + prefetch: work starts when the player asks for the
 // subtitle list, not when the user picks the subtitle.
@@ -216,8 +255,10 @@ const inflight=new Map();
 function getSrt(type,id,extra){
   const key=cacheKey(type,id,extra);
   if(!inflight.has(key)){
-    const p=buildSrt(type,id,extra,key).finally(()=>inflight.delete(key));
-    p.catch(()=>{}); // prefetch errors surface on the real request
+    let resolveSource;const source=new Promise(r=>resolveSource=r);
+    const p=buildSrt(type,id,extra,key,resolveSource).finally(()=>inflight.delete(key));
+    p.catch(()=>{resolveSource(false)}); // prefetch errors surface on the real request
+    p.source=source;
     inflight.set(key,p);
   }
   return inflight.get(key);
@@ -235,6 +276,7 @@ const server=http.createServer(async(req,res)=>{
   };
   try{
     if(req.method==='OPTIONS'){res.writeHead(204,cors);return res.end()}
+    if(req.method!=='GET'&&req.method!=='HEAD')return send(405,'text/plain','method not allowed');
     if(url.pathname==='/'||url.pathname==='/health')
       return send(200,'application/json',JSON.stringify({ok:true,service:'Legendas Português por IA',
         version:manifest.version,geminiConfigured:Boolean(process.env.GEMINI_API_KEY)}));
@@ -249,9 +291,12 @@ const server=http.createServer(async(req,res)=>{
       if(!ID_RE.test(id))return send(200,'application/json',JSON.stringify({subtitles:[]}));
       const job=getSrt(type,id,extra); // prefetch in background
       // If it fails fast (no subtitle at all), don't offer a phantom entry.
+      // Wait until we know a source exists (or translation started);
+      // only a slow unknown still gets offered after the cap.
       const settled=await Promise.race([
+        job.source,
         job.then(()=>true,()=>false),
-        sleep(1500).then(()=>null)]);
+        sleep(8000).then(()=>null)]);
       if(settled===false)
         return send(200,'application/json',JSON.stringify({subtitles:[]}));
       const host=req.headers.host,proto=req.headers['x-forwarded-proto']||'http';
