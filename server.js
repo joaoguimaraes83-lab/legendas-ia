@@ -1,4 +1,4 @@
-// Legendas Português por IA v0.6.1 - Stremio/Nuvio addon (no dependencies, Node 18+)
+// Legendas Português por IA v0.6.2 - Stremio/Nuvio addon (no dependencies, Node 18+)
 // v0.6.1 code-review hardening: server-side subtitle downloads now use
 // the same host allowlist as direct URLs (no SSRF via a poisoned list
 // payload or redirect), malformed request targets no longer crash the
@@ -32,12 +32,12 @@ const PORT=process.env.PORT||7000, CACHE=path.join(__dirname,'cache');
 const CONCURRENCY=Math.max(1,Math.min(4,+process.env.TRANSLATE_CONCURRENCY||2));
 const CHUNK=100;
 fs.mkdirSync(CACHE,{recursive:true});
-const manifest={id:'org.legendas.ia',version:'0.6.1',name:'Legendas Português por IA',
+const manifest={id:'org.legendas.ia',version:'0.6.2',name:'Legendas Português por IA',
   description:'Legenda portuguesa existente ou tradução IA do inglês para português europeu',
   resources:[{name:'subtitles',types:['movie','series'],idPrefixes:['tt']}],
   types:['movie','series'],idPrefixes:['tt'],catalogs:[],behaviorHints:{configurable:false}};
 const sleep=ms=>new Promise(r=>setTimeout(r,ms));
-const UA='Mozilla/5.0 (compatible; LegendasPortuguesIA/0.6.1)';
+const UA='Mozilla/5.0 (compatible; LegendasPortuguesIA/0.6.2)';
 // Bounded semaphore with slot transfer: the woken waiter inherits the
 // slot (inFlight is not decremented first), so a new arrival can never
 // sneak in between wake and resume and exceed the cap. Queue length
@@ -588,7 +588,7 @@ async function runtimeMinutes(type,id){
   const k=type+'|'+id,hit=runtimeCache.get(k);
   if(hit&&Date.now()-hit.at<hit.ttl){
     runtimeCache.delete(k);runtimeCache.set(k,hit); // LRU touch
-    return hit.min;
+    return hit;
   }
   if(!runtimeInflight.has(k))
     runtimeInflight.set(k,runtimeMinutesInner(type,id,k)
@@ -598,10 +598,10 @@ async function runtimeMinutes(type,id){
 async function runtimeMinutesInner(type,id,k){
   const imdb=id.split(':')[0];
   const base=(process.env.CINEMETA_BASE_URL||'https://v3-cinemeta.strem.io').replace(/\/$/,'');
-  let min=0,ok=false;
+  let min=0,ok=false,tvdb=0,name='';
   try{
     const r=await fetchT(`${base}/meta/${type}/${imdb}.json`,{},4000);
-    if(r.ok){const meta=(await jsonCapped(r,5*1024*1024)).meta||{};ok=true;
+    if(r.ok){const meta=(await jsonCapped(r,5*1024*1024)).meta||{};ok=true;tvdb=parseInt(meta.tvdb_id,10)||0;name=String(meta.name||'').slice(0,200);
       if(type==='series'&&Array.isArray(meta.videos)){
         const [,se,ep]=id.split(':');
         const v=meta.videos.find(v=>v&&+v.season===+se&&+v.episode===+ep);
@@ -615,8 +615,8 @@ async function runtimeMinutesInner(type,id,k){
   }catch(e){}
   // A transient failure must not disable the completeness floor for
   // 24h: cache failures for 10 minutes only.
-  cacheSet(runtimeCache,k,{at:Date.now(),min,ttl:ok?24*3600*1000:10*60*1000},100);
-  return min;
+  const out={min,tvdb,name};cacheSet(runtimeCache,k,{at:Date.now(),...out,ttl:ok?24*3600*1000:10*60*1000},100);
+  return out;
 }
 const LIST_TTL=6*3600*1000,LIST_STALE=24*3600*1000;
 const listCache=new Map(),listInflight=new Map(),validCache=new Map(),validInflight=new Map();
@@ -888,6 +888,148 @@ function directSubUrl(c){
     return u.toString();
   }catch(e){return null}
 }
+// --- Extra sources (never block the main list) -------------------------
+// Gestdown/Subvault: public, no key, series only (Addic7ed mirror).
+// SubDL: only when SUBDL_API_KEY is set in the host panel; without it
+// the source is completely inactive. Both are raced against a short
+// deadline, cached 6h (negative 1h), and back off globally on
+// 429/5xx. Entries are direct provider URLs; main PT ranking unchanged.
+const extraCache=new Map(),extraInflight=new Map();
+let gestdownBackoffUntil=0,subdlBackoffUntil=0;
+function extraRace(p,ms=2500){
+  return Promise.race([p.catch(()=>[]),sleep(ms).then(()=>[])]);
+}
+async function extraJson(url,headers){
+  const r=await fetchT(url,{headers:{Accept:'application/json',...headers}},6000);
+  if(!r.ok){if(r.body)r.body.cancel().catch(()=>{});
+    const e=new Error('extra '+r.status);e.status=r.status;
+    const ra=r.headers.get('retry-after');
+    if(ra)e.retryMs=isNaN(+ra)?Math.max(0,Date.parse(ra)-Date.now()):+ra*1000;
+    throw e}
+  return jsonCapped(r,2*1024*1024);
+}
+function versionScore(version,extra){
+  const name=normName(version),file=normName(extraParams(extra).filename||'');
+  let score=0;
+  if(/web|bluray|blu ray/.test(name))score+=30;
+  if(/dvdrip|hdtv|xvid/.test(name))score-=20;
+  if(file)for(const tok of ['web dl','webrip','bluray','1080p','720p','2160p','x264','x265','hevc','amzn','nf'])
+    if((' '+file+' ').includes(' '+tok+' ')&&(' '+name+' ').includes(' '+tok+' '))score+=40;
+  return score;
+}
+async function gestdownInner(type,id,extra){
+  if(type!=='series'||Date.now()<gestdownBackoffUntil)return [];
+  const [,se,ep]=id.split(':');
+  const meta=await runtimeMinutes(type,id);
+  const bases=process.env.GESTDOWN_BASE_URL?[process.env.GESTDOWN_BASE_URL.replace(/\/$/,'')]
+    :['https://api.gestdown.info','https://api.subvault.tv'];
+  for(const base of bases){
+    try{
+      let show=null;
+      if(meta.tvdb){
+        const d=await extraJson(`${base}/shows/external/tvdb/${meta.tvdb}`);
+        show=(d.shows||[])[0]||null;
+      }
+      if(!show&&meta.name){
+        const d=await extraJson(`${base}/shows/search/${encodeURIComponent(meta.name)}`);
+        const shows=d.shows||[];
+        show=shows.find(x=>normName(x.name)===normName(meta.name))||null;
+      }
+      if(!show||!/^[A-Za-z0-9_-]{1,64}$/.test(String(show.id)))continue;
+      const out=[];
+      for(const [lang,penalty] of [['Portuguese',0],['Portuguese (Brazilian)',-200]]){
+        const d=await extraJson(`${base}/subtitles/get/${show.id}/${+se}/${+ep}/${encodeURIComponent(lang)}`);
+        const subs=(d.matchingSubtitles||d.subtitles||[])
+          .filter(x=>x&&x.completed!==false&&(x.downloadUri||x.download))
+          .map(x=>({x,score:penalty+(x.hearingImpaired?-250:0)+versionScore(x.version,extra)}))
+          .sort((a,b)=>b.score-a.score);
+        for(const {x} of subs){
+          let u;try{u=new URL(x.downloadUri||x.download,base)}catch(e){continue}
+          if(u.origin!==new URL(base).origin)continue;
+          if(!/^\/subtitles\/download\/[A-Za-z0-9_-]+$/.test(u.pathname))continue;
+          out.push({id:'legendas-ia-gd'+(out.length+1),url:u.toString(),lang:'por'});
+          if(out.length>=2)return out;
+        }
+      }
+      return out;
+    }catch(e){
+      if(e.status===429||e.status>=500)
+        gestdownBackoffUntil=Date.now()+Math.min(3600000,Math.max(60000,e.retryMs||300000));
+      // try mirror base next
+    }
+  }
+  return [];
+}
+async function subdlInner(type,id,extra){
+  const key=process.env.SUBDL_API_KEY;
+  if(!key||Date.now()<subdlBackoffUntil)return [];
+  const [imdb,se,ep]=id.split(':');
+  const base=(process.env.SUBDL_BASE_URL||'https://api.subdl.com').replace(/\/$/,'');
+  const q=new URLSearchParams({api_key:key,imdb_id:imdb,languages:'PT,BR_PT',
+    subs_per_page:'30',unpack:'1',releases:'1',client:'stremio',type});
+  if(type==='series'){q.set('season_number',String(+se));q.set('episode_number',String(+ep))}
+  let d;
+  try{d=await extraJson(`${base}/api/v1/subtitles?${q}`)}
+  catch(e){
+    if(e.status===429||e.status>=500||e.status===401||e.status===403)
+      subdlBackoffUntil=Date.now()+Math.min(3600000,Math.max(60000,e.retryMs||300000));
+    return [];
+  }
+  const rows=[];
+  for(const s of (Array.isArray(d.subtitles)?d.subtitles:[]).slice(0,60)){
+    if(!s)continue;
+    if(type==='series'&&s.season!=null&&+s.season!==+se)continue;
+    if(type==='series'&&s.episode!=null&&+s.episode!==+ep&&!s.full_season)continue;
+    const lang=String(s.lang||s.language||'').toUpperCase();
+    const isPT=lang==='PT',isBR=lang==='BR_PT'||lang==='PT_BR';
+    if(!isPT&&!isBR)continue;
+    const files=Array.isArray(s.unpack_files)?s.unpack_files:[];
+    // Prefer the exact episode file inside a season pack.
+    const epRe=new RegExp('s0?'+(+se)+'e0?'+(+ep)+'\\b','i');
+    const file=files.find(f=>f&&epRe.test(String(f.name||f.file_name||'')))
+      ||files.find(f=>f&&/\.srt$/i.test(String(f.name||f.file_name||'')))
+      ||files[0];
+    let raw=file&&(file.url||file.download_url);
+    if(!raw&&s.url&&!/\.zip($|\?)/i.test(s.url))raw=s.url;
+    if(!raw)continue;
+    let u;
+    try{u=new URL(raw.startsWith('http')?raw:'https://dl.subdl.com'+(raw.startsWith('/')?raw:'/'+raw))}
+    catch(e){continue}
+    const testOrigin=process.env.SUBDL_BASE_URL&&u.origin===new URL(base).origin;
+    if(u.protocol!=='https:'&&!testOrigin)continue;
+    if(!/(^|\.)subdl\.com$/i.test(u.hostname)&&!testOrigin)continue;
+    u.username='';u.password='';
+    let score=(isPT?0:-200)+(s.hi?-250:0)+versionScore(s.release_name,extra);
+    const fps=parseFloat(s.fps)||0;
+    if(Math.abs(fps-23.976)<0.01)score+=80;else if(fps===25)score-=80;
+    rows.push({url:u.toString(),score});
+  }
+  rows.sort((a,b)=>b.score-a.score);
+  const seen=new Set(),out=[];
+  for(const r of rows){
+    if(seen.has(r.url))continue;seen.add(r.url);
+    out.push({id:'legendas-ia-sd'+(out.length+1),url:r.url,lang:'por'});
+    if(out.length>=2)break;
+  }
+  return out;
+}
+function extraEntries(type,id,extra){
+  const k=type+'|'+id+'|'+extra+'|'+(process.env.SUBDL_API_KEY?'sd':'nosd');
+  const hit=extraCache.get(k);
+  if(hit&&Date.now()-hit.at<hit.ttl)return Promise.resolve(hit.list);
+  if(!extraInflight.has(k)){
+    extraInflight.set(k,(async()=>{
+      const [gd,sd]=await Promise.all([
+        gestdownInner(type,id,extra).catch(()=>[]),
+        subdlInner(type,id,extra).catch(()=>[])]);
+      const list=[...gd,...sd];
+      cacheSet(extraCache,k,{at:Date.now(),list,ttl:list.length?LIST_TTL:3600000},50);
+      if(list.length)console.log('fontes extra',id,list.map(x=>x.id).join(','));
+      return list;
+    })().finally(()=>extraInflight.delete(k)));
+  }
+  return extraRace(extraInflight.get(k));
+}
 const ID_RE=/^tt\d{1,12}(?::\d{1,4}:\d{1,4})?$/;
 const server=http.createServer(async(req,res)=>{
   const cors={'Access-Control-Allow-Origin':'*',
@@ -935,7 +1077,7 @@ const server=http.createServer(async(req,res)=>{
       // (Cloudflare, CORS *, UTF-8 SRT) - the same URLs the official
       // OpenSubtitles addon returns. Render downloads nothing here:
       // no validation traffic, so its IP rate limit cannot break PT.
-      const [subs,runtimeMin]=await Promise.all([osList(type,id,extra),runtimeMinutes(type,id)]);
+      const extraP=extraEntries(type,id,extra);const [subs,metaInfo]=await Promise.all([osList(type,id,extra),runtimeMinutes(type,id)]);const runtimeMin=metaInfo.min;
       const ptRanked=rankedCandidates(subs,['por','pob'],extra,type,id);
       // v0.6.0: metadata-only ranking offered half-files first (live
       // 23 Dec: Shawshank pt1 ended 71min, Return of the King all 4
@@ -1002,6 +1144,7 @@ const server=http.createServer(async(req,res)=>{
           .filter(r=>/^[A-Za-z0-9_-]{1,64}$/.test(String(r.c.id)));
         if(enRanked.length)iaCandId='ia:'+enRanked[0].c.id;
       }
+      for(const e of await extraP)if(entries.length<8&&!entries.some(x=>x.url===e.url))entries.push(e);
       if(iaCandId){if(picked.incomplete)entries.unshift(iaEntry(iaCandId));else entries.push(iaEntry(iaCandId))}
       console.log('lista',id,'entradas',entries.length,'pt-diretas',
         entries.length-(iaCandId?1:0),'ia',iaCandId?'sim':'não');
@@ -1080,4 +1223,4 @@ if(require.main===module){
   if(pruneTimer.unref)pruneTimer.unref();
   server.listen(PORT,()=>console.log('Legendas Português por IA v'+manifest.version,'on',PORT));
 }
-module.exports={scoreCandidate,rankedCandidates,plausibleSrt,srtStats,contentScore,cleanSrt,parse,validSrt,extraParams,manifest,validatedCandidates,completeOnly};
+module.exports={extraEntries,gestdownInner,subdlInner,scoreCandidate,rankedCandidates,plausibleSrt,srtStats,contentScore,cleanSrt,parse,validSrt,extraParams,manifest,validatedCandidates,completeOnly};
