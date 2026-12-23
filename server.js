@@ -1,4 +1,8 @@
-// Legendas Português por IA v0.6.4 - Stremio/Nuvio addon (no dependencies, Node 18+)
+// Legendas Português por IA v0.6.5 - Stremio/Nuvio addon (no dependencies, Node 18+)
+// v0.6.5 SECURITY: SubDL download URLs carry api_key upstream, so they
+// are NEVER handed to players. Entries point at /srt/subdl/<signed
+// token>.srt; the key is stripped before signing and re-added only
+// server-side on the proxied download (host allowlist, size cap, cache).
 // v0.6.1 code-review hardening: server-side subtitle downloads now use
 // the same host allowlist as direct URLs (no SSRF via a poisoned list
 // payload or redirect), malformed request targets no longer crash the
@@ -32,12 +36,12 @@ const PORT=process.env.PORT||7000, CACHE=path.join(__dirname,'cache');
 const CONCURRENCY=Math.max(1,Math.min(4,+process.env.TRANSLATE_CONCURRENCY||2));
 const CHUNK=100;
 fs.mkdirSync(CACHE,{recursive:true});
-const manifest={id:'org.legendas.ia',version:'0.6.4',name:'Legendas Português por IA',
+const manifest={id:'org.legendas.ia',version:'0.6.5',name:'Legendas Português por IA',
   description:'Legenda portuguesa existente ou tradução IA do inglês para português europeu',
   resources:[{name:'subtitles',types:['movie','series'],idPrefixes:['tt']}],
   types:['movie','series'],idPrefixes:['tt'],catalogs:[],behaviorHints:{configurable:false}};
 const sleep=ms=>new Promise(r=>setTimeout(r,ms));
-const UA='Mozilla/5.0 (compatible; LegendasPortuguesIA/0.6.4)';
+const UA='Mozilla/5.0 (compatible; LegendasPortuguesIA/0.6.5)';
 // Bounded semaphore with slot transfer: the woken waiter inherits the
 // slot (inFlight is not decremented first), so a new arrival can never
 // sneak in between wake and resume and exceed the cap. Queue length
@@ -885,6 +889,7 @@ function directSubUrl(c){
     if(u.port&&u.port!=='443')return null;
     if(!/(^|\.)strem\.io$/i.test(u.hostname)&&!/(^|\.)opensubtitles\.org$/i.test(u.hostname))return null;
     u.username='';u.password=''; // never propagate embedded credentials
+    for(const k of [...u.searchParams.keys()])if(/api_?key/i.test(k))u.searchParams.delete(k);
     return u.toString();
   }catch(e){return null}
 }
@@ -893,7 +898,9 @@ function directSubUrl(c){
 // SubDL: only when SUBDL_API_KEY is set in the host panel; without it
 // the source is completely inactive. Both are raced against a short
 // deadline, cached 6h (negative 1h), and back off globally on
-// 429/5xx. Entries are direct provider URLs; main PT ranking unchanged.
+// 429/5xx. Gestdown entries are direct provider URLs; SubDL entries
+// are signed proxy paths (their URLs embed the api_key). Main PT
+// ranking unchanged.
 const extraCache=new Map(),extraInflight=new Map();
 let gestdownBackoffUntil=0,subdlBackoffUntil=0;
 const subdlDiag={lastAt:null,lastStatus:'never',lastError:null,lastCount:0,lastUsable:0,lastZipOnly:0};
@@ -961,6 +968,111 @@ async function gestdownInner(type,id,extra){
   }
   return [];
 }
+
+// --- SubDL signed proxy (key never leaves the server) -----------------
+// Upstream SubDL file URLs embed ?api_key=...; handing them to the
+// player exposed the key to anyone who opened the subtitle list.
+// Entries now carry an HMAC-signed, expiring token over the key-free
+// URL. The proxy re-adds the key server-side, validates the host on
+// every redirect hop, caps the body, and caches the cleaned SRT.
+const subdlProxyCache=new Map(),subdlProxyInflight=new Map();
+const subdlSlot=makeSemaphore(3,20,15000);
+function subdlRedact(v){
+  let t=String(v==null?'':v);
+  const k=process.env.SUBDL_API_KEY;
+  if(k)t=t.split(k).join('[redacted]');
+  return t.replace(/api_key=[^&\s"']+/gi,'api_key=[redacted]');
+}
+function subdlAllowedUrl(u){
+  try{
+    if(!(u instanceof URL))u=new URL(String(u));
+    const base=process.env.SUBDL_BASE_URL;
+    const testOrigin=base&&u.origin===new URL(base).origin;
+    if(!testOrigin){
+      if(u.protocol!=='https:')return null;
+      if(u.port&&u.port!=='443')return null;
+      if(!/(^|\.)subdl\.com$/i.test(u.hostname))return null;
+    }
+    if(/\.(zip|rar|7z)$/i.test(u.pathname))return null;
+    const out=new URL(u.toString());
+    out.username='';out.password='';
+    // Strip the key (and any param whose value IS the key) before the
+    // URL is signed: the token payload is only base64, not encrypted.
+    const key=process.env.SUBDL_API_KEY;
+    for(const [k,v] of [...out.searchParams.entries()])
+      if(/api_?key/i.test(k)||(key&&v===key))out.searchParams.delete(k);
+    return out;
+  }catch(e){return null}
+}
+function subdlSecret(){
+  const key=process.env.SUBDL_API_KEY;
+  if(!key)return null;
+  return crypto.createHash('sha256').update('legendas-subdl-proxy-v1:'+key).digest();
+}
+function subdlProxyPath(rawUrl){
+  const secret=subdlSecret();if(!secret)return null;
+  const u=subdlAllowedUrl(rawUrl);if(!u)return null;
+  const payload=Buffer.from(JSON.stringify({u:u.toString(),
+    exp:Date.now()+7*24*3600*1000})).toString('base64url');
+  const sig=crypto.createHmac('sha256',secret).update(payload).digest('base64url');
+  return '/srt/subdl/'+payload+'.'+sig+'.srt';
+}
+function subdlVerifyToken(token){
+  const secret=subdlSecret();if(!secret)return null;
+  const m=/^([A-Za-z0-9_-]{10,4096})\.([A-Za-z0-9_-]{20,128})$/.exec(String(token||''));
+  if(!m)return null;
+  const expect=crypto.createHmac('sha256',secret).update(m[1]).digest();
+  let got;try{got=Buffer.from(m[2],'base64url')}catch(e){return null}
+  if(got.length!==expect.length||!crypto.timingSafeEqual(got,expect))return null;
+  let d;try{d=JSON.parse(Buffer.from(m[1],'base64url').toString('utf8'))}catch(e){return null}
+  if(!d||typeof d.u!=='string'||!(d.exp>Date.now())||d.exp>Date.now()+8*24*3600*1000)return null;
+  return subdlAllowedUrl(d.u);
+}
+async function fetchSubdlSrt(token){
+  const target=subdlVerifyToken(token);
+  if(!target)return null;
+  const cacheId=crypto.createHash('sha256').update(target.toString()).digest('hex');
+  const hit=subdlProxyCache.get(cacheId);
+  if(hit&&Date.now()-hit.at<6*3600*1000)return hit.text;
+  const file=path.join(CACHE,'subdl-'+cacheId.slice(0,32)+'.pt.srt');
+  const disk=readCachedSrt(file,7*24*3600*1000);
+  if(disk){cacheSet(subdlProxyCache,cacheId,{at:Date.now(),text:disk},50);return disk}
+  if(!subdlProxyInflight.has(cacheId)){
+    subdlProxyInflight.set(cacheId,subdlSlot(async()=>{
+      let url=new URL(target.toString());
+      url.searchParams.set('api_key',process.env.SUBDL_API_KEY);
+      let r=null;
+      for(let hop=0;hop<=3;hop++){
+        r=await fetchT(url.toString(),{redirect:'manual',
+          headers:{Accept:'application/x-subrip,text/vtt,text/plain,*/*'}},15000);
+        if(![301,302,303,307,308].includes(r.status))break;
+        const loc=r.headers.get('location');
+        if(r.body)r.body.cancel().catch(()=>{});
+        if(!loc||hop===3)throw new Error('subdl redirect');
+        const next=subdlAllowedUrl(new URL(loc,url));
+        if(!next)throw new Error('subdl redirect host blocked');
+        url=next;url.searchParams.set('api_key',process.env.SUBDL_API_KEY);
+      }
+      if(!r.ok||!r.body){if(r.body)r.body.cancel().catch(()=>{});
+        const e=new Error('subdl download '+r.status);e.status=r.status;throw e}
+      const buf0=await readCapped(r,5*1024*1024);
+      if(!buf0)throw new Error('subdl demasiado grande');
+      let buf=buf0;
+      if(buf.length>2&&buf[0]===0x1f&&buf[1]===0x8b)
+        buf=zlib.gunzipSync(buf,{maxOutputLength:5*1024*1024});
+      if(buf.length>2&&buf[0]===0x50&&buf[1]===0x4b)throw new Error('subdl zip');
+      const text=decodeSrt(buf,null);
+      if(!validSrt(text))throw new Error('subdl srt inválido');
+      const cleaned=cleanSrt(text);
+      const out=validSrt(cleaned)?cleaned:normalizeSrt(text);
+      cacheSet(subdlProxyCache,cacheId,{at:Date.now(),text:out},50);
+      try{writeCache(file,out)}catch(e){}
+      return out;
+    }).finally(()=>subdlProxyInflight.delete(cacheId)));
+  }
+  return subdlProxyInflight.get(cacheId);
+}
+
 function subdlLang(v,fallback){
   const x=String(v||'').trim().toUpperCase().replace(/[\s-]+/g,'_');
   if(x==='PT'||x==='POR'||x==='PORTUGUESE'||x==='PORTUGUES'||x==='PT_PT')return 'PT';
@@ -971,7 +1083,7 @@ async function subdlInner(type,id,extra){
   const key=process.env.SUBDL_API_KEY;
   const done=(list,status,error,count,zipOnly)=>{
     subdlDiag.lastAt=new Date().toISOString();subdlDiag.lastStatus=status;
-    subdlDiag.lastError=error?String(error).slice(0,160):null;
+    subdlDiag.lastError=error?subdlRedact(error).slice(0,160):null;
     subdlDiag.lastCount=count||0;subdlDiag.lastUsable=list.length;subdlDiag.lastZipOnly=zipOnly||0;
     list.ok=status==='ok';return list;
   };
@@ -1018,20 +1130,18 @@ async function subdlInner(type,id,extra){
       let u;
       try{u=new URL(String(raw).startsWith('http')?raw:'https://dl.subdl.com'+(String(raw).startsWith('/')?raw:'/'+raw))}
       catch(e){continue}
-      const testOrigin=process.env.SUBDL_BASE_URL&&u.origin===new URL(base).origin;
-      if(u.protocol!=='https:'&&!testOrigin)continue;
-      if(!/(^|\.)subdl\.com$/i.test(u.hostname)&&!testOrigin)continue;
-      u.username='';u.password='';
+      const proxyPath=subdlProxyPath(u.toString());
+      if(!proxyPath)continue;
       let score=(lang==='PT'?0:-200)+((s.hi||(file&&file.hi))?-250:0)+versionScore(s.release_name||(file&&file.release_name),extra);
       const fps=parseFloat(s.fps)||0;
       if(Math.abs(fps-23.976)<0.01)score+=80;else if(fps===25)score-=80;
-      rows.push({url:u.toString(),score,lang});
+      rows.push({url:proxyPath,dedupe:subdlAllowedUrl(u.toString()).toString(),score,lang});
     }
   }));
   rows.sort((a,b)=>b.score-a.score);
   const seen=new Set(),out=[];
   for(const r of rows){
-    if(seen.has(r.url))continue;seen.add(r.url);
+    if(seen.has(r.dedupe||r.url))continue;seen.add(r.dedupe||r.url);
     out.push({id:'legendas-ia-sd'+(out.length+1),url:r.url,lang:'por'});
     if(out.length>=2)break;
   }
@@ -1177,11 +1287,33 @@ const server=http.createServer(async(req,res)=>{
           .filter(r=>/^[A-Za-z0-9_-]{1,64}$/.test(String(r.c.id)));
         if(enRanked.length)iaCandId='ia:'+enRanked[0].c.id;
       }
-      for(const e of await extraP)if(entries.length<8&&!entries.some(x=>x.url===e.url))entries.push(e);
+      for(const e of await extraP){
+        const abs=e.url.startsWith('/')?`${proto}://${host}${e.url}`:e.url;
+        if(entries.length<8&&!entries.some(x=>x.url===abs))entries.push({...e,url:abs});
+      }
       if(iaCandId){if(picked.incomplete)entries.unshift(iaEntry(iaCandId));else entries.push(iaEntry(iaCandId))}
       console.log('lista',id,'entradas',entries.length,'pt-diretas',
         entries.length-(iaCandId?1:0),'ia',iaCandId?'sim':'não');
       return send(200,'application/json',JSON.stringify({subtitles:entries}));
+    }
+    m=url.pathname.match(/^\/srt\/subdl\/([^/]+)\.srt$/);
+    if(m){
+      let token;try{token=decodeURIComponent(m[1])}catch(e){return send(404,'text/plain','not found')}
+      const srtHeaders={'Content-Type':'application/x-subrip; charset=utf-8',...cors,
+        'X-Content-Type-Options':'nosniff',
+        'Cache-Control':'public, max-age=86400',
+        'Content-Disposition':'inline; filename="legendas-pt.srt"'};
+      if(!subdlVerifyToken(token))return send(404,'text/plain','not found');
+      if(req.method==='HEAD'){res.writeHead(200,srtHeaders);return res.end()}
+      try{
+        const srt=await fetchSubdlSrt(token);
+        if(!srt)return send(404,'text/plain','not found');
+        res.writeHead(200,srtHeaders);return res.end(srt);
+      }catch(e){
+        if(e.code==='QUEUE_FULL')return send(503,'text/plain','serviço ocupado, tenta outra vez');
+        console.log('subdl proxy falhou',subdlRedact(e.message||e).slice(0,160));
+        return send(502,'text/plain','legenda indisponível');
+      }
     }
     m=url.pathname.match(/^\/srt\/(movie|series)\/([^/]+)\.srt$/);
     if(m){
@@ -1236,7 +1368,7 @@ const server=http.createServer(async(req,res)=>{
     }
     send(404,'text/plain','not found');
   }catch(e){
-    console.log('erro',String(req.url).replace(/\s+/g,' ').slice(0,200),e.message||e);
+    console.log('erro',subdlRedact(String(req.url).replace(/\s+/g,' ').slice(0,200)),subdlRedact(e.message||e).slice(0,200));
     // Never leak internal error text (paths, upstream details) to clients.
     if(e.code==='QUEUE_FULL')return send(503,'text/plain','serviço ocupado, tenta outra vez');
     if(!res.headersSent)send(500,'text/plain','erro interno');
@@ -1256,4 +1388,4 @@ if(require.main===module){
   if(pruneTimer.unref)pruneTimer.unref();
   server.listen(PORT,()=>console.log('Legendas Português por IA v'+manifest.version,'on',PORT));
 }
-module.exports={extraEntries,gestdownInner,subdlInner,subdlDiag,scoreCandidate,rankedCandidates,plausibleSrt,srtStats,contentScore,cleanSrt,parse,validSrt,extraParams,manifest,validatedCandidates,completeOnly};
+module.exports={extraEntries,gestdownInner,subdlInner,subdlDiag,subdlProxyPath,subdlVerifyToken,fetchSubdlSrt,scoreCandidate,rankedCandidates,plausibleSrt,srtStats,contentScore,cleanSrt,parse,validSrt,extraParams,manifest,validatedCandidates,completeOnly};
