@@ -1,4 +1,18 @@
-// Legendas Português por IA v0.6.7 - Stremio/Nuvio addon (no dependencies, Node 18+)
+// Legendas Português por IA v0.6.8 - Stremio/Nuvio addon (no dependencies, Node 18+)
+// v0.6.8 audit fixes (64 fresh titles +1, 267 non-IA entries opened):
+// completeness had NO upper bound, so double-episode files validated
+// as good and poisoned relative completeness (live Office S1E1 only
+// entry ended 37.6min, Avatar gd1 43.6min for a 23min episode);
+// empty-cue-heavy direct PT files (Spirited Away pt1: 246/1331 empty
+// cues) and ad/HI-heavy files could still rank as good; SubDL sd
+// survived 0/65: API ok (count=2 usable=2) but parallel sd1+sd2
+// validation downloads hit download 429, then a fixed 5min global
+// backoff + 10min negative cache suppressed every following title.
+// Now SubDL is queried PT-first (BR only if needed), downloads are
+// serialised, validation is sequential with backfill candidates and
+// stops after 1 surviving sd (2 gd), a 429 stops further sd tries
+// and backoff/negative-cache follow Retry-After; diag records sd
+// outcomes/survivors only (Gestdown drops polluted it).
 // v0.6.7 audit fixes (50 fresh titles, 195 non-IA entries opened, all
 // 200, no halves): short films (<45min) no longer fail absolute
 // plausibility thresholds and put IA first over complete PT; raw
@@ -51,12 +65,12 @@ const PORT=process.env.PORT||7000, CACHE=path.join(__dirname,'cache');
 const CONCURRENCY=Math.max(1,Math.min(4,+process.env.TRANSLATE_CONCURRENCY||2));
 const CHUNK=100;
 fs.mkdirSync(CACHE,{recursive:true});
-const manifest={id:'org.legendas.ia',version:'0.6.7',name:'Legendas Português por IA',
+const manifest={id:'org.legendas.ia',version:'0.6.8',name:'Legendas Português por IA',
   description:'Legenda portuguesa existente ou tradução IA do inglês para português europeu',
   resources:[{name:'subtitles',types:['movie','series'],idPrefixes:['tt']}],
   types:['movie','series'],idPrefixes:['tt'],catalogs:[],behaviorHints:{configurable:false}};
 const sleep=ms=>new Promise(r=>setTimeout(r,ms));
-const UA='Mozilla/5.0 (compatible; LegendasPortuguesIA/0.6.7)';
+const UA='Mozilla/5.0 (compatible; LegendasPortuguesIA/0.6.8)';
 // Bounded semaphore with slot transfer: the woken waiter inherits the
 // slot (inFlight is not decremented first), so a new arrival can never
 // sneak in between wake and resume and exceed the cap. Queue length
@@ -470,7 +484,13 @@ function plausibleStats(st,type,runtimeMin){
   // Judge against the known runtime instead; density floor is low
   // because silent/near-silent shorts legitimately have ~1 block/min.
   if(type!=='series'&&runtimeMin>0&&runtimeMin<45)
-    return st.blocks>=10&&st.last>=runtimeMin*60*0.7&&st.perMin>=0.5&&st.perMin<=30;
+    return st.blocks>=10&&st.last>=runtimeMin*60*0.7&&st.last<=runtimeMin*60*1.5&&st.perMin>=0.5&&st.perMin<=30;
+  // Upper bound: a double-episode/double-feature file is not a good
+  // subtitle for this id, however complete it looks from below.
+  // Generous factors: series runtimeMin is already 0.8x series
+  // runtime (live Breaking Bad pilot comp 1.47, Crown 1.29) and
+  // Cinemeta movie runtimes can be short (Nausicaa comp 1.23).
+  if(runtimeMin>0&&st.last>runtimeMin*60*(type==='series'?1.65:1.4))return false;
   // Forced/partial files span the whole film with very few blocks;
   // density separates them from real dialogue subtitles.
   // Absurd density = signs/karaoke ASS dump (live Your Name: 17026 blocks,
@@ -551,11 +571,26 @@ async function validatedCandidates(subs,langs,baseUrl,extra,type,id,limit=4,runt
         const adCount=blocks.filter(b=>/(www\.|https?:\/\/|\S+@\S+\.(com|net|org|pt)|opensubtitles|allsubs|addic7ed)/i.test(b[1])).length;
         const hiRatio=blocks.length?blocks.filter(b=>/^\[.*\]$|^\(.*\)$|♪/.test(b[1].trim())).length/blocks.length:0;
         const moji=mojibake||0;
-        const defect=(moji>=10?600:0)+(adCount>=3?300:adCount*60)+(hiRatio>0.25?300:0);
+        // Empty cues: parse() silently drops timing blocks with no
+        // text, so stats looked fine while the direct file the
+        // player receives is full of empty cues (live Spirited
+        // Away pt1: 246/1331). Count them in the raw text.
+        const rawParts=text.replace(/^\uFEFF/,'').replace(/\r/g,'').trim().split(/\n\s*\n/);
+        let emptyCues=0;const seenBlk=new Set();let dupBlocks=0;
+        for(const part of rawParts){
+          const lines=part.trim().split('\n');const ti=lines.findIndex(x=>x.includes('-->'));
+          if(ti<0)continue;
+          if(!cleanText(lines.slice(ti+1).join(' ').replace(/\{[^}]+\}/g,'')))emptyCues++;
+        }
+        for(const b of blocks){const k=b[0]+'|'+b[1].toLowerCase();
+          if(seenBlk.has(k))dupBlocks++;seenBlk.add(k)}
+        const emptyRatio=rawParts.length?emptyCues/rawParts.length:0;
+        const defect=(moji>=10?600:0)+(adCount>=3?300:adCount*60)+(hiRatio>0.25?300:0)
+          +(emptyRatio>0.05?600:emptyRatio>0.01?150:0)+(dupBlocks>=5?150:0);
         pool.push({cand:r,
           hash:crypto.createHash('sha1').update(blocks.map(b=>b.join('|')).join('\n')).digest('hex'),
           total:r.score+contentScoreStats(stats,type,runtimeMin)-defect,
-          plausible:plausibleStats(stats,type,runtimeMin)&&moji<10,stats});
+          plausible:plausibleStats(stats,type,runtimeMin)&&moji<10&&emptyRatio<=0.1,stats,defect});
       }else{
         failures++;batchFailures++;
         if(status===403||status===429)throttled=true;
@@ -595,19 +630,30 @@ async function validatedCandidates(subs,langs,baseUrl,extra,type,id,limit=4,runt
 function completeOnly(pool,runtimeMin){
   const plaus=pool.filter(x=>x.plausible&&x.stats);
   if(!plaus.length)return [];
-  const maxLast=Math.max(...plaus.map(x=>x.stats.last));
+  const lasts=plaus.map(x=>x.stats.last).sort((a,b)=>a-b);
+  const median=lasts[Math.floor(lasts.length/2)]||0;
+  // One double-length outlier must not define completeness and
+  // exclude every normal file as a relative half (live Office).
+  const maxLast=(median>0&&lasts[lasts.length-1]>median*1.6&&lasts.length>=3)
+    ?median:lasts[lasts.length-1];
   // Absolute completeness vs known runtime: relative-only passed when
   // EVERY candidate was a half (live Two Towers: 4 entries ending
   // ~60min of a 179min film). 75% allows credits/dialogue ending early;
   // no upper bound (extended editions legitimately exceed runtime).
   const floor=runtimeMin?runtimeMin*60*0.75:0;
-  const complete=plaus.filter(x=>x.stats.last>=Math.max(maxLast*0.8,floor)&&x.stats.first<=maxLast*0.15);
+  const complete=plaus.filter(x=>x.stats.last>=Math.max(maxLast*0.8,floor)&&x.stats.last<=maxLast*1.6&&x.stats.first<=maxLast*0.15);
   // A file spanning the whole episode at half the dialogue density of
   // the others is forced/sparse (live: Grey's S10E1 pt4, 734 blocks vs
   // 1485 over the same 85min) - drop it when denser alternatives exist.
   const maxPerMin=Math.max(...complete.map(x=>x.stats.perMin),0);
   const dense=complete.filter(x=>x.stats.perMin>=maxPerMin*0.5);
-  return dense.length?dense:complete;
+  const base=dense.length?dense:complete;
+  // Ad/HI/empty-cue-heavy files are not "good" when a cleaner
+  // complete alternative was scanned (live GOT pt4 5 ad blocks,
+  // Prestige pt4 3, Rick and Morty pt1-4 3 each - the latter stay
+  // only because every scanned candidate was ad-heavy).
+  const clean=base.filter(x=>(x.defect||0)<300);
+  return clean.length?clean:base;
 }
 async function bestCandidate(subs,langs,baseUrl,extra,type,id){
   const v=await validatedCandidates(subs,langs,baseUrl,extra,type,id,1);
@@ -944,7 +990,7 @@ function directSubUrl(c){
 // ranking unchanged.
 const extraCache=new Map(),extraInflight=new Map();
 let gestdownBackoffUntil=0,subdlBackoffUntil=0;
-const subdlDiag={lastAt:null,lastStatus:'never',lastError:null,lastCount:0,lastUsable:0,lastZipOnly:0,lastDropAt:null,lastDropReason:null,lastDownloadStatus:null};
+const subdlDiag={lastAt:null,lastStatus:'never',lastError:null,lastCount:0,lastUsable:0,lastZipOnly:0,lastDropAt:null,lastDropReason:null,lastDownloadStatus:null,lastSurvived:null,lastOutcomes:[]};
 function extraRace(p,ms=6000){
   return Promise.race([p.catch(()=>[]),sleep(ms).then(()=>[])]);
 }
@@ -997,7 +1043,7 @@ async function gestdownInner(type,id,extra){
           if(u.origin!==new URL(base).origin)continue;
           if(!/^\/subtitles\/download\/[A-Za-z0-9_-]+$/.test(u.pathname))continue;
           out.push({id:'legendas-ia-gd'+(out.length+1),url:'/srt/gestdown/'+u.hostname+u.pathname+'.srt',lang:'por'});
-          if(out.length>=2)return out;
+          if(out.length>=4)return out;
         }
       }
       return out;
@@ -1017,7 +1063,7 @@ async function gestdownInner(type,id,extra){
 // URL. The proxy re-adds the key server-side, validates the host on
 // every redirect hop, caps the body, and caches the cleaned SRT.
 const subdlProxyCache=new Map(),subdlProxyInflight=new Map();
-const subdlSlot=makeSemaphore(3,20,15000);
+const subdlSlot=makeSemaphore(1,20,15000); // serial: parallel sd downloads hit 429 live
 function subdlRedact(v){
   let t=String(v==null?'':v);
   const k=process.env.SUBDL_API_KEY;
@@ -1094,8 +1140,11 @@ async function fetchSubdlSrt(token){
         if(!next)throw new Error('subdl redirect host blocked');
         url=next;url.searchParams.set('api_key',process.env.SUBDL_API_KEY);
       }
-      if(!r.ok||!r.body){if(r.body)r.body.cancel().catch(()=>{});
-        const e=new Error('subdl download '+r.status);e.status=r.status;throw e}
+      if(!r.ok||!r.body){const ra=r.headers.get('retry-after');
+        if(r.body)r.body.cancel().catch(()=>{});
+        const e=new Error('subdl download '+r.status);e.status=r.status;
+        if(ra)e.retryMs=isNaN(+ra)?Math.max(0,Date.parse(ra)-Date.now()):+ra*1000;
+        throw e}
       const buf0=await readCapped(r,5*1024*1024);
       if(!buf0)throw new Error('subdl demasiado grande');
       let buf=buf0;
@@ -1136,7 +1185,7 @@ async function subdlInner(type,id,extra){
   // Query PT and BR_PT separately: top-level rows carry no language
   // field (docs example), and unpack_files only exists for packs, so
   // a combined query left lang unknown and every row was dropped.
-  await Promise.all(['PT','BR_PT'].map(async qlang=>{
+  for(const qlang of ['PT','BR_PT']){ if(rows.length>=2)break;
     const q=new URLSearchParams({api_key:key,imdb_id:imdb,languages:qlang,
       subs_per_page:'30',unpack:'1',releases:'1',client:'stremio',type:type==='series'?'tv':'movie'});
     if(type==='series'){q.set('season_number',String(+se));q.set('episode_number',String(+ep))}
@@ -1145,10 +1194,11 @@ async function subdlInner(type,id,extra){
     catch(e){
       lastErr='http '+(e.status||e.message||'erro');
       if(e.status===429||e.status>=500||e.status===401||e.status===403)
-        subdlBackoffUntil=Date.now()+Math.min(3600000,Math.max(60000,e.retryMs||300000));
-      return;
+        subdlBackoffUntil=Date.now()+(e.retryMs?Math.min(3600000,Math.max(5000,e.retryMs)):300000);
+      if(e.status===429||e.status===401||e.status===403)break; // don't burn a second query
+      continue;
     }
-    if(!d||d.status===false){lastErr=String((d&&d.error)||'status false');return}
+    if(!d||d.status===false){lastErr=String((d&&d.error)||'status false');continue}
     anyOk=true;
     for(const s of (Array.isArray(d.subtitles)?d.subtitles:[]).slice(0,60)){
       if(!s)continue;total++;
@@ -1178,13 +1228,13 @@ async function subdlInner(type,id,extra){
       if(Math.abs(fps-23.976)<0.01)score+=80;else if(fps===25)score-=80;
       rows.push({url:proxyPath,dedupe:subdlAllowedUrl(u.toString()).toString(),score,lang});
     }
-  }));
+  }
   rows.sort((a,b)=>b.score-a.score);
   const seen=new Set(),out=[];
   for(const r of rows){
     if(seen.has(r.dedupe||r.url))continue;seen.add(r.dedupe||r.url);
     out.push({id:'legendas-ia-sd'+(out.length+1),url:r.url,lang:'por'});
-    if(out.length>=2)break;
+    if(out.length>=4)break; // backfill candidates; validation caps survivors
   }
   if(!anyOk)return done(out,'error',lastErr||'sem resposta',total,zipOnly);
   return done(out,out.length?'ok':(zipOnly?'zip-only':'empty'),lastErr,total,zipOnly);
@@ -1265,43 +1315,84 @@ async function extraEntryText(e){
 // incomplete, or runtime unreliable e.g. recut episodes) only broken,
 // empty, implausible, duplicate and relatively-half extras are dropped.
 const extraFailCache=new Map(); // url -> retry-after ts (negative cache)
-function noteExtraDrop(reason){
+// Diag is SubDL-only: Gestdown drops used to overwrite lastDropReason,
+// and a single last-reason hid what happened to sd1 when sd2 failed.
+function noteExtraDrop(e,reason){
+  if(!e.id.includes('-sd'))return;
   subdlDiag.lastDropAt=new Date().toISOString();
   subdlDiag.lastDropReason=String(reason).slice(0,120);
+  subdlDiag.lastOutcomes=[...subdlDiag.lastOutcomes.slice(-3),String(reason).slice(0,80)];
 }
 async function validateExtras(list,type,runtimeMin,strict,ptHashes){
   if(!list.length)return list;
-  const checked=await Promise.all(list.map(async e=>{
-    // A failed extra download was re-attempted on EVERY list request
-    // (no negative cache), hammering SubDL/Gestdown and burning quota
-    // while the entry was dropped anyway. Back off 10 minutes.
-    if((extraFailCache.get(e.url)||0)>Date.now()){noteExtraDrop('negative-cache '+e.id);return null}
+  // Sequential, with backfill candidates (up to 4/source from the
+  // list builders) and survivor caps: 2 Gestdown, 1 SubDL. Live
+  // v0.6.7 downloaded sd1+sd2 in parallel on every list; the second
+  // (or both) hit SubDL download 429, a fixed 5min global backoff
+  // plus 10min negative cache then suppressed sd on every following
+  // title (0/65 survived, API itself ok). One surviving sd extra
+  // alongside PT+gd+IA is enough; do not spend a second download.
+  const caps={gd:2,sd:1},survived={gd:0,sd:0},ok=[];
+  const seen=new Set(ptHashes||[]);
+  let sdStopped=false;
+  for(const e of list){
+    const src=e.id.includes('-sd')?'sd':'gd';
+    if(survived[src]>=caps[src])continue;
+    if(src==='sd'&&sdStopped)continue;
+    if((extraFailCache.get(e.url)||0)>Date.now()){noteExtraDrop(e,'negative-cache '+e.id);continue}
+    let x=null;
     try{
       const text=await extraEntryText(e);
-      if(!text||!validSrt(text)){if(extraFailCache.size>200)extraFailCache.clear();extraFailCache.set(e.url,Date.now()+600000);noteExtraDrop('invalid '+e.id);return null}
-      const blocks=parse(text),stats=srtStatsFromBlocks(blocks);
-      if(!plausibleStats(stats,type,runtimeMin)){noteExtraDrop('implausible '+e.id+' blocks='+stats.blocks+' last='+Math.round(stats.last/60)+'min perMin='+stats.perMin);return null}
-      const hash=crypto.createHash('sha1').update(blocks.map(b=>b.join('|')).join('\n')).digest('hex');
-      return {e,stats,hash};
-    }catch(err){
-      if(extraFailCache.size>200)extraFailCache.clear();extraFailCache.set(e.url,Date.now()+600000);
-      if(e.id.includes('-sd')){
-        subdlDiag.lastDownloadStatus=err.status||0;
-        if(err.status===429||err.status===403||err.status>=500)
-          subdlBackoffUntil=Date.now()+Math.min(3600000,Math.max(60000,err.retryMs||300000));
+      if(!text||!validSrt(text)){
+        if(extraFailCache.size>200)extraFailCache.clear();
+        extraFailCache.set(e.url,Date.now()+600000);
+        noteExtraDrop(e,'invalid '+e.id);continue;
       }
-      noteExtraDrop('download '+e.id+' status='+(err.status||err.message||'erro'));
-      return null}
-  }));
-  const ok=checked.filter(Boolean);
-  const maxLast=Math.max(...ok.map(x=>x.stats.last),0);
-  const seen=new Set(ptHashes||[]),out=[];
-  for(const x of ok){
-    if(seen.has(x.hash))continue;
-    if(strict&&runtimeMin>0&&(x.stats.last<runtimeMin*60*0.75||x.stats.first>runtimeMin*60*0.15)){noteExtraDrop('strict-half '+x.e.id+' last='+Math.round(x.stats.last/60)+'min runtime='+runtimeMin);continue}
-    if(!strict&&maxLast>0&&x.stats.last<maxLast*0.8){noteExtraDrop('relative-half '+x.e.id);continue}
-    seen.add(x.hash);out.push(x.e);
+      const blocks=parse(text),stats=srtStatsFromBlocks(blocks);
+      if(!plausibleStats(stats,type,runtimeMin)){
+        noteExtraDrop(e,'implausible '+e.id+' blocks='+(stats?stats.blocks:0)
+          +' last='+(stats?Math.round(stats.last/60):0)+'min runtime='+runtimeMin);
+        continue;
+      }
+      const hash=crypto.createHash('sha1').update(blocks.map(b=>b.join('|')).join('\n')).digest('hex');
+      x={e,stats,hash,src};
+    }catch(err){
+      let negMs=600000;
+      if(src==='sd'){
+        subdlDiag.lastDownloadStatus=err.status||0;
+        if(err.status===429||err.status===403||err.status>=500){
+          const backMs=err.retryMs?Math.min(3600000,Math.max(5000,err.retryMs)):300000;
+          subdlBackoffUntil=Date.now()+backMs;
+          negMs=backMs; // retry when the backoff ends, not a fixed 10min
+          sdStopped=true; // a second sd download now only deepens the limit
+        }
+      }
+      if(extraFailCache.size>200)extraFailCache.clear();
+      extraFailCache.set(e.url,Date.now()+negMs);
+      noteExtraDrop(e,'download '+e.id+' status='+(err.status||err.message||'erro'));
+      continue;
+    }
+    if(seen.has(x.hash)){noteExtraDrop(e,'duplicate '+e.id);continue}
+    if(strict&&runtimeMin>0&&(x.stats.last<runtimeMin*60*0.75
+        ||x.stats.last>runtimeMin*60*(type==='series'?1.65:1.4)
+        ||x.stats.first>runtimeMin*60*0.15)){
+      noteExtraDrop(e,'strict-range '+e.id+' last='+Math.round(x.stats.last/60)+'min runtime='+runtimeMin);
+      continue;
+    }
+    // Relative-half vs already-surviving extras (sequential form of
+    // the old maxLast check, without downloading every candidate).
+    const refLast=Math.max(...ok.map(y=>y.stats.last),0);
+    if(!strict&&refLast>0&&x.stats.last<refLast*0.8){
+      noteExtraDrop(e,'relative-half '+e.id);continue;
+    }
+    seen.add(x.hash);ok.push(x);survived[src]++;
+    if(src==='sd'){
+      subdlDiag.lastDownloadStatus=200;
+      subdlDiag.lastOutcomes=[...subdlDiag.lastOutcomes.slice(-3),'survived '+e.id];
+    }
   }
+  if(list.some(e=>e.id.includes('-sd')))subdlDiag.lastSurvived=survived.sd;
+  const out=ok.map(x=>x.e);
   if(out.length<list.length)console.log('extras validados',out.length,'de',list.length);
   return out;
 }
@@ -1536,9 +1627,9 @@ const server=http.createServer(async(req,res)=>{
 });
 // Slow-loris / socket bounds; requestTimeout must still allow a full
 // IA translation (deadline 10min) to finish on its GET.
-server.headersTimeout=30000;
+server.headersTimeout=60000;
 server.requestTimeout=15*60*1000;
-server.keepAliveTimeout=5000;
+server.keepAliveTimeout=30000; // 5s caused client socket-reuse resets on HEAD probes (9/63 live)
 server.maxConnections=256;
 server.on('error',e=>console.log('server erro',e.message));
 if(require.main===module){
