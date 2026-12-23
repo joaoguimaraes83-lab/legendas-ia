@@ -32,7 +32,7 @@ const PORT=process.env.PORT||7000, CACHE=path.join(__dirname,'cache');
 const CONCURRENCY=Math.max(1,Math.min(4,+process.env.TRANSLATE_CONCURRENCY||2));
 const CHUNK=100;
 fs.mkdirSync(CACHE,{recursive:true});
-const manifest={id:'org.legendas.ia',version:'0.6.2',name:'Legendas Português por IA',
+const manifest={id:'org.legendas.ia',version:'0.6.3',name:'Legendas Português por IA',
   description:'Legenda portuguesa existente ou tradução IA do inglês para português europeu',
   resources:[{name:'subtitles',types:['movie','series'],idPrefixes:['tt']}],
   types:['movie','series'],idPrefixes:['tt'],catalogs:[],behaviorHints:{configurable:false}};
@@ -966,7 +966,7 @@ async function subdlInner(type,id,extra){
   const [imdb,se,ep]=id.split(':');
   const base=(process.env.SUBDL_BASE_URL||'https://api.subdl.com').replace(/\/$/,'');
   const q=new URLSearchParams({api_key:key,imdb_id:imdb,languages:'PT,BR_PT',
-    subs_per_page:'30',unpack:'1',releases:'1',client:'stremio',type});
+    subs_per_page:'30',unpack:'1',releases:'1',client:'stremio',type:type==='series'?'tv':'movie'});
   if(type==='series'){q.set('season_number',String(+se));q.set('episode_number',String(+ep))}
   let d;
   try{d=await extraJson(`${base}/api/v1/subtitles?${q}`)}
@@ -975,20 +975,23 @@ async function subdlInner(type,id,extra){
       subdlBackoffUntil=Date.now()+Math.min(3600000,Math.max(60000,e.retryMs||300000));
     return [];
   }
+  if(d&&d.status===false){console.log('subdl erro',String(d.error||'').slice(0,120));return []}
   const rows=[];
   for(const s of (Array.isArray(d.subtitles)?d.subtitles:[]).slice(0,60)){
     if(!s)continue;
     if(type==='series'&&s.season!=null&&+s.season!==+se)continue;
     if(type==='series'&&s.episode!=null&&+s.episode!==+ep&&!s.full_season)continue;
-    const lang=String(s.lang||s.language||'').toUpperCase();
-    const isPT=lang==='PT',isBR=lang==='BR_PT'||lang==='PT_BR';
-    if(!isPT&&!isBR)continue;
     const files=Array.isArray(s.unpack_files)?s.unpack_files:[];
     // Prefer the exact episode file inside a season pack.
     const epRe=new RegExp('s0?'+(+se)+'e0?'+(+ep)+'\\b','i');
     const file=files.find(f=>f&&epRe.test(String(f.name||f.file_name||'')))
       ||files.find(f=>f&&/\.srt$/i.test(String(f.name||f.file_name||'')))
       ||files[0];
+    // Real API: top-level subtitle has no lang field; language is on
+    // unpack_files[].language (docs example). Fall back to top-level.
+    const lang=String(s.lang||s.language||(file&&file.language)||'').toUpperCase();
+    const isPT=lang==='PT',isBR=lang==='BR_PT'||lang==='PT_BR';
+    if(!isPT&&!isBR)continue;
     let raw=file&&(file.url||file.download_url);
     if(!raw&&s.url&&!/\.zip($|\?)/i.test(s.url))raw=s.url;
     if(!raw)continue;
@@ -1051,7 +1054,7 @@ const server=http.createServer(async(req,res)=>{
     if(req.method!=='GET'&&req.method!=='HEAD')return send(405,'text/plain','method not allowed');
     if(url.pathname==='/'||url.pathname==='/health')
       return send(200,'application/json',JSON.stringify({ok:true,service:'Legendas Português por IA',
-        version:manifest.version,geminiConfigured:Boolean(process.env.GEMINI_API_KEY)}));
+        version:manifest.version,geminiConfigured:Boolean(process.env.GEMINI_API_KEY),subdlConfigured:Boolean(process.env.SUBDL_API_KEY)}));
     if(url.pathname==='/manifest.json')
       return send(200,'application/json',JSON.stringify(manifest),'public, max-age=300');
     // Stremio shape: /subtitles/{type}/{id}[/{extra}].json
