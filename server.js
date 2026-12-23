@@ -1,4 +1,4 @@
-// Legendas Português por IA v0.5.7 - Stremio/Nuvio addon (no dependencies, Node 18+)
+// Legendas Português por IA v0.5.8 - Stremio/Nuvio addon (no dependencies, Node 18+)
 // v0.5.7 REDESIGN - direct PT URLs, no proxy bottleneck. Live failure of
 // v0.5.6: manifest/list OK but every /srt PT pick timed out >60s. Cause:
 // validation downloads from the single Render IP got it rate-limited by
@@ -24,12 +24,12 @@ const PORT=process.env.PORT||7000, CACHE=path.join(__dirname,'cache');
 const CONCURRENCY=Math.max(1,Math.min(4,+process.env.TRANSLATE_CONCURRENCY||2));
 const CHUNK=100;
 fs.mkdirSync(CACHE,{recursive:true});
-const manifest={id:'org.legendas.ia',version:'0.5.7',name:'Legendas Português por IA',
+const manifest={id:'org.legendas.ia',version:'0.5.8',name:'Legendas Português por IA',
   description:'Legenda portuguesa existente ou tradução IA do inglês para português europeu',
   resources:[{name:'subtitles',types:['movie','series'],idPrefixes:['tt']}],
   types:['movie','series'],idPrefixes:['tt'],catalogs:[],behaviorHints:{configurable:false}};
 const sleep=ms=>new Promise(r=>setTimeout(r,ms));
-const UA='Mozilla/5.0 (compatible; LegendasPortuguesIA/0.5.7)';
+const UA='Mozilla/5.0 (compatible; LegendasPortuguesIA/0.5.8)';
 async function fetchT(url,opts={},ms=12000){
   const c=new AbortController(),t=setTimeout(()=>c.abort(),ms);
   if(t.unref)t.unref(); // deadline covers body too, not just headers
@@ -310,7 +310,7 @@ function rankedCandidates(subs,langs,extra,type,id){
       return lang==='en'?(l==='en'||l==='eng'):l===lang;
     }).forEach(c=>{
       const {score,why}=scoreCandidate(c,ex,type,id);
-      out.push({c,lang,score:score-li*1200,why}); // por strictly before pob, even against a hash-matched pob
+      out.push({c,lang,score:score-li*200,why}); // por strictly before pob, even against a hash-matched pob
     });
   });
   // dedupe same release+fps (same file uploaded twice)
@@ -374,12 +374,12 @@ async function validatedCandidates(subs,langs,baseUrl,extra,type,id,limit=4){
   // concurrency 2, NO retries, stop the moment enough distinct good
   // entries exist, and stop at the first sign of throttling. Typical
   // cost is 4 downloads for a PT list (was 16 PT + 8 EN before retries).
-  const batchSize=limit>1?4:2, maxScan=limit>1?12:6;
+  const batchSize=2, maxScan=limit>1?10:6;
   const pool=[];let idx=0,failures=0,scanned=0;
   const hashOf=t=>crypto.createHash('sha1').update(parse(t).map(b=>b.join('|')).join('\n')).digest('hex');
   while(idx<ranked.length&&idx<maxScan){
     const batch=ranked.slice(idx,idx+batchSize);idx+=batch.length;scanned+=batch.length;
-    const results=await mapPool(batch,2,r=>fetchSrtDetailed(r.c,baseUrl));
+    const results=await mapPool(batch,1,r=>fetchSrtDetailed(r.c,baseUrl));
     let batchFailures=0,throttled=false;
     batch.forEach((r,i)=>{
       const {text,status}=results[i];
@@ -447,7 +447,7 @@ async function bestCandidate(subs,langs,baseUrl,extra,type,id){
 // fails, so a throttled list endpoint degrades to yesterday's list
 // instead of an empty one. Concurrent identical requests share one fetch.
 const LIST_TTL=6*3600*1000,LIST_STALE=24*3600*1000;
-const listCache=new Map(),listInflight=new Map();
+const listCache=new Map(),listInflight=new Map(),validCache=new Map();
 async function osList(type,id,extra){
   const k=type+'|'+id+'|'+extra,hit=listCache.get(k);
   if(hit&&Date.now()-hit.at<LIST_TTL)return hit.subs;
@@ -688,8 +688,23 @@ const server=http.createServer(async(req,res)=>{
       // no validation traffic, so its IP rate limit cannot break PT.
       const subs=await osList(type,id,extra);
       const ptRanked=rankedCandidates(subs,['por','pob'],extra,type,id);
+      // v0.5.8: metadata-only ranking offered half-files first (live
+      // 23 Dec: Shawshank pt1 ended 71min, Return of the King all 4
+      // ended <=106min). Validate sequentially (max 10, concurrency 1,
+      // stop on throttle), cache the validated pick 6h, still serve
+      // DIRECT URLs, and fall back to metadata ranking if validation
+      // downloads fail - never an empty list while PT exists.
+      const vk=type+'|'+id+'|'+extra;
+      let picked=validCache.get(vk);
+      if(!picked||Date.now()-picked.at>LIST_TTL){
+        const base=(process.env.OPENSUBTITLES_ADDON||'https://opensubtitles-v3.strem.io').replace(/\/$/,'');
+        const v=await validatedCandidates(subs,['por','pob'],base,extra,type,id,4).catch(()=>null);
+        const good=v&&v.hasGood?v.map(x=>x.cand):[];
+        picked={at:Date.now(),list:good.length?good:ptRanked.slice(0,4),validated:good.length>0};
+        if(picked.validated){validCache.set(vk,picked);if(validCache.size>50)validCache.delete(validCache.keys().next().value)}
+      }
       const entries=[];
-      for(const r of ptRanked){
+      for(const r of picked.list){
         if(entries.length>=4)break;
         const direct=directSubUrl(r.c);
         if(!direct)continue;
