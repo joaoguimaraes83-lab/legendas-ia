@@ -1,4 +1,12 @@
-// Legendas Português por IA v0.6.0 - Stremio/Nuvio addon (no dependencies, Node 18+)
+// Legendas Português por IA v0.6.1 - Stremio/Nuvio addon (no dependencies, Node 18+)
+// v0.6.1 code-review hardening: server-side subtitle downloads now use
+// the same host allowlist as direct URLs (no SSRF via a poisoned list
+// payload or redirect), malformed request targets no longer crash the
+// process, upstream bodies are size-capped, OpenSubtitles/translation
+// concurrency queues are bounded and race-free, validation is deduped
+// in flight and degraded picks are cached briefly instead of
+// re-downloading on every list request, disk cache is pruned, and
+// cand/id/extra inputs are length- and shape-validated.
 // v0.5.7 REDESIGN - direct PT URLs, no proxy bottleneck. Live failure of
 // v0.5.6: manifest/list OK but every /srt PT pick timed out >60s. Cause:
 // validation downloads from the single Render IP got it rate-limited by
@@ -24,21 +32,73 @@ const PORT=process.env.PORT||7000, CACHE=path.join(__dirname,'cache');
 const CONCURRENCY=Math.max(1,Math.min(4,+process.env.TRANSLATE_CONCURRENCY||2));
 const CHUNK=100;
 fs.mkdirSync(CACHE,{recursive:true});
-const manifest={id:'org.legendas.ia',version:'0.6.0',name:'Legendas Português por IA',
+const manifest={id:'org.legendas.ia',version:'0.6.1',name:'Legendas Português por IA',
   description:'Legenda portuguesa existente ou tradução IA do inglês para português europeu',
   resources:[{name:'subtitles',types:['movie','series'],idPrefixes:['tt']}],
   types:['movie','series'],idPrefixes:['tt'],catalogs:[],behaviorHints:{configurable:false}};
 const sleep=ms=>new Promise(r=>setTimeout(r,ms));
-const UA='Mozilla/5.0 (compatible; LegendasPortuguesIA/0.5.8)';
+const UA='Mozilla/5.0 (compatible; LegendasPortuguesIA/0.6.1)';
+// Bounded semaphore with slot transfer: the woken waiter inherits the
+// slot (inFlight is not decremented first), so a new arrival can never
+// sneak in between wake and resume and exceed the cap. Queue length
+// and wait time are capped - an unbounded queue under a burst of
+// distinct ids/extras would otherwise hang requests and grow memory.
+function queueFullError(){const e=new Error('fila cheia');e.code='QUEUE_FULL';return e}
+function makeSemaphore(max,queueCap,waitMs){
+  let inFlight=0;const queue=[];
+  return async function(fn){
+    if(inFlight>=max){
+      if(queue.length>=queueCap)throw queueFullError();
+      await new Promise((resolve,reject)=>{
+        const w={resolve,reject,timer:setTimeout(()=>{
+          const i=queue.indexOf(w);if(i>=0)queue.splice(i,1);
+          reject(queueFullError());
+        },waitMs)};
+        if(w.timer.unref)w.timer.unref();
+        queue.push(w);
+      });
+      // Slot transferred from the finisher: inFlight already counts us.
+    }else inFlight++;
+    try{return await fn()}finally{
+      const n=queue.shift();
+      if(n){clearTimeout(n.timer);n.resolve()}else inFlight--;
+    }
+  };
+}
+// Read a response body with a hard size cap (upstream JSON/text was
+// previously read unbounded: a huge or endless body = memory DoS).
+async function readCapped(r,limit){
+  if(!r.body)return Buffer.alloc(0);
+  const chunks=[];let total=0;
+  for await(const chunk of r.body){
+    total+=chunk.length;
+    if(total>limit){try{await r.body.cancel()}catch(e){}return null}
+    chunks.push(Buffer.from(chunk));
+  }
+  return Buffer.concat(chunks);
+}
+async function jsonCapped(r,limit){
+  const buf=await readCapped(r,limit);
+  if(!buf)throw new Error('resposta demasiado grande');
+  return JSON.parse(buf.toString('utf8'));
+}
+function cacheSet(map,k,v,cap){
+  map.delete(k);map.set(k,v);
+  while(map.size>cap)map.delete(map.keys().next().value);
+}
 async function fetchT(url,opts={},ms=12000){
   const c=new AbortController(),t=setTimeout(()=>c.abort(),ms);
   if(t.unref)t.unref(); // deadline covers body too, not just headers
   const ext=opts.signal;
-  if(ext){if(ext.aborted)c.abort();else ext.addEventListener('abort',()=>c.abort(),{once:true})}
+  if(ext){if(ext.aborted)c.abort();
+    else{const onAbort=()=>c.abort();
+      ext.addEventListener('abort',onAbort,{once:true});
+      c.signal.addEventListener('abort',()=>ext.removeEventListener('abort',onAbort),{once:true})}}
   return fetch(url,{...opts,signal:c.signal,
     headers:{'User-Agent':UA,...(opts.headers||{})}})
 }
 async function gemini(prompt){
+  if(!process.env.GEMINI_API_KEY)throw new Error('Gemini não configurado');
   const base=process.env.GEMINI_BASE_URL||'https://generativelanguage.googleapis.com';
   const models=['gemini-flash-lite-latest','gemini-flash-latest'];
   let lastErr;
@@ -51,9 +111,9 @@ async function gemini(prompt){
           method:'POST',headers:{'Content-Type':'application/json','x-goog-api-key':process.env.GEMINI_API_KEY||''},
           body:JSON.stringify({contents:[{parts:[{text:prompt}]}],
             generationConfig:{temperature:0.2,maxOutputTokens:8192}})},60000);
-      }catch(e){lastErr=e;await sleep(delay);delay*=2;continue}
+      }catch(e){lastErr=e;if(attempt<2)await sleep(delay);delay*=2;continue}
       if(r.ok){
-        const d=await r.json().catch(()=>null);
+        const d=await jsonCapped(r,2*1024*1024).catch(()=>null);
         const text=d&&d.candidates&&d.candidates[0]&&d.candidates[0].content
           &&d.candidates[0].content.parts&&d.candidates[0].content.parts.map(p=>p.text||'').join('');
         const fin=d&&d.candidates&&d.candidates[0]&&d.candidates[0].finishReason;
@@ -61,12 +121,15 @@ async function gemini(prompt){
         if(text&&fin==='MAX_TOKENS'){lastErr=new Error('Gemini truncado');break}
         lastErr=new Error('Gemini resposta vazia');break;
       }
-      const body=await r.text().catch(()=>'');
-      console.log('Gemini',model,r.status,body.slice(0,200));
+      const bodyBuf=await readCapped(r,64*1024).catch(()=>null);
+      const body=bodyBuf?bodyBuf.toString('utf8'):'';
+      console.log('Gemini',model,r.status,body.slice(0,200).replace(/\s+/g,' '));
       lastErr=new Error('Gemini '+r.status);
       if(r.status!==429&&r.status<500)break; // try next model on 4xx (e.g. model gone)
+      if(attempt>=2)break; // no pointless sleep after the last attempt
       let wait=delay;const ra=r.headers.get('retry-after');
-      if(ra&&!isNaN(+ra))wait=Math.max(wait,+ra*1000);
+      if(ra){const raMs=isNaN(+ra)?Date.parse(ra)-Date.now():+ra*1000;
+        if(isFinite(raMs)&&raMs>0)wait=Math.max(wait,raMs)}
       const m=body.match(/retryDelay"?\s*:\s*"([\d.]+)s"/);
       if(m)wait=Math.max(wait,Math.ceil(+m[1]*1000)+1000);
       if(wait>30000)break; // quota exhausted: fail fast, don't hang the player
@@ -132,12 +195,13 @@ function cleanSrt(t){
   return out.map((b,i)=>(i+1)+'\n'+b[1]+'\n'+b[2]).join('\n\n')+'\n';
 }
 async function translateLines(texts){
-  const numbered=texts.map((t,j)=>`${j+1}. ${t}`).join('\n');
+  const numbered=texts.map((t,j)=>`${j+1}. ${String(t).slice(0,1000)}`).join('\n');
   const reply=await gemini('Translate each numbered subtitle line to European Portuguese (PT-PT), natural spoken style. Reply with the same numbering, one line each, nothing else:\n'+numbered);
   const got={};for(const line of reply.split('\n')){
     const m=line.trim().replace(/^\*\*/,'').match(/^(\d+)\s*[.)\-:]+\s*(.*)/);
     if(m&&m[2]&&+m[1]>=1&&+m[1]<=texts.length&&!got[+m[1]])
-      got[+m[1]]=m[2].replace(/\*\*$/,'').trim()}
+      // Strip any HTML the model adds: served SRT text must stay inert.
+      got[+m[1]]=cleanText(m[2].replace(/\*\*$/,'')).slice(0,1000)}
   return texts.map((_,j)=>got[j+1]||null);
 }
 async function translateChunk(chunk,depth=0){
@@ -171,12 +235,18 @@ async function translateSrt(srt,key){
   const blocks=parse(srt).filter(b=>!(AD_RE.test(b[1])&&b[1].length<140)),out=new Array(blocks.length);
   const srcHash=crypto.createHash('sha1').update(srt).digest('hex').slice(0,10);
   const progressFile=path.join(CACHE,key+'-'+srcHash+'.progress.json');
-  let done={};try{done=JSON.parse(fs.readFileSync(progressFile,'utf8'))}catch(e){}
+  let done={};
+  try{
+    if(fs.statSync(progressFile).size<=2*1024*1024){
+      const parsed=JSON.parse(fs.readFileSync(progressFile,'utf8'));
+      if(parsed&&typeof parsed==='object'&&!Array.isArray(parsed))done=parsed;
+    }
+  }catch(e){}
   let writeChain=Promise.resolve();
   const saveProgress=()=>{
     const snapshot=JSON.stringify(done);
     writeChain=writeChain.then(async()=>{
-      const tmp=progressFile+'.'+process.pid+'.tmp';
+      const tmp=progressFile+'.'+process.pid+'.'+crypto.randomBytes(4).toString('hex')+'.tmp';
       await fs.promises.writeFile(tmp,snapshot);
       await fs.promises.rename(tmp,progressFile);
     }).catch(()=>{});
@@ -188,19 +258,33 @@ async function translateSrt(srt,key){
     if(i-start+1>=CHUNK||chars>6000){jobs.push([start,i+1]);start=i+1;chars=0}
   }
   if(start<blocks.length)jobs.push([start,blocks.length]);
-  let next=0,finished=0;
+  let next=0,finished=0,firstErr=null;
+  // Overall deadline: progress is saved per chunk, so failing here is
+  // resumable on the next pick instead of hanging the player for hours
+  // across dozens of chunks x Gemini retries.
+  const deadline=Date.now()+10*60*1000;
   async function worker(){
-    while(next<jobs.length){
+    // Stop taking new jobs on the first error and let in-flight jobs
+    // settle: Promise.all alone rejects early while sibling workers
+    // keep burning Gemini quota detached, and a retry request would
+    // then run a second translation over the same progress file.
+    while(!firstErr&&next<jobs.length){
       const [i,end]=jobs[next++],chunk=blocks.slice(i,end);
-      let lines=(done[i]&&done[i].length===chunk.length)?done[i]:await translateChunk(chunk);
-      done[i]=lines;saveProgress();
-      chunk.forEach((b,j)=>out[i+j]=[String(i+j+1),b[0],wrapLine(lines[j])]);
-      finished+=chunk.length;
-      console.log('translated',finished,'/',blocks.length);
+      try{
+        if(Date.now()>deadline)throw new Error('tradução excedeu o prazo');
+        const cachedLines=done[i];
+        let lines=(Array.isArray(cachedLines)&&cachedLines.length===chunk.length
+          &&cachedLines.every(x=>typeof x==='string'))?cachedLines:await translateChunk(chunk);
+        done[i]=lines;saveProgress();
+        chunk.forEach((b,j)=>out[i+j]=[String(i+j+1),b[0],wrapLine(String(lines[j]).slice(0,1000))]);
+        finished+=chunk.length;
+        console.log('translated',finished,'/',blocks.length);
+      }catch(e){if(!firstErr)firstErr=e}
     }
   }
   await Promise.all(Array.from({length:Math.min(CONCURRENCY,jobs.length)},worker));
   await writeChain;
+  if(firstErr)throw firstErr;
   try{fs.unlinkSync(progressFile)}catch(e){}
   return out.map(b=>b.join('\n')).join('\n\n')+'\n';
 }
@@ -208,12 +292,7 @@ async function translateSrt(srt,key){
 // prefetch) otherwise burst past the rate limit and every download
 // fails at once, which used to surface as an empty/degraded list.
 // Kept at 2 in flight: the count of requests matters, and so does burst.
-let osInFlight=0;const osQueue=[];
-async function osSlot(fn){
-  if(osInFlight>=2)await new Promise(r=>osQueue.push(r));
-  osInFlight++;
-  try{return await fn()}finally{osInFlight--;const n=osQueue.shift();if(n)n()}
-}
+const osSlot=makeSemaphore(2,60,25000);
 async function openSubtitlesList(type,id,extra){
   const base=(process.env.OPENSUBTITLES_ADDON||'https://opensubtitles-v3.strem.io').replace(/\/$/,'');
   const encExtra=extra.split('&').filter(Boolean).map(p=>{const i=p.indexOf('=');
@@ -226,16 +305,30 @@ async function openSubtitlesList(type,id,extra){
     let wait=800*(attempt+1)*(attempt+1);
     try{
       const r=await osSlot(()=>fetchT(url,{headers:{Accept:'application/json'}},15000));
-      if(r.ok)return (await r.json()).subtitles||[];
+      if(r.ok){
+        const d=await jsonCapped(r,2*1024*1024);
+        // Validate shape and keep only fields we use: a malformed or
+        // hostile payload must not crash ranking or bloat the cache.
+        const keep=['id','url','lang','m','movieReleaseName','subtitleFileName',
+          'releaseGroup','fpsMilli','g','season','episode'];
+        return (Array.isArray(d&&d.subtitles)?d.subtitles:[])
+          .filter(c=>c&&typeof c==='object'
+            &&(typeof c.id==='string'||typeof c.id==='number')
+            &&typeof c.url==='string'&&c.url.length<=2048)
+          .slice(0,500)
+          .map(c=>{const o={};for(const k of keep)if(c[k]!==undefined)o[k]=c[k];return o});
+      }
+      if(r.body)r.body.cancel().catch(()=>{});
       lastErr=new Error('OpenSubtitles '+r.status);
       if(r.status!==403&&r.status!==429&&r.status<500)break;
       const ra=r.headers.get('retry-after');
-      if(ra&&!isNaN(+ra))wait=Math.max(wait,+ra*1000);
+      if(ra){const raMs=isNaN(+ra)?Date.parse(ra)-Date.now():+ra*1000;
+        if(isFinite(raMs)&&raMs>0)wait=Math.max(wait,raMs)}
       // A long Retry-After means the IP is throttled: retrying inside
       // this request only deepens the limit. Fail now; the empty result
       // is never cached, so the player's next request tries again.
       if(wait>8000)break;
-    }catch(e){lastErr=e}
+    }catch(e){lastErr=e;if(e.code==='QUEUE_FULL')break}
     if(attempt<2)await sleep(wait);
   }
   throw lastErr;
@@ -255,6 +348,26 @@ function extraParams(extra){
     const i=pair.indexOf('=');if(i>0){try{o[pair.slice(0,i)]=decodeURIComponent(pair.slice(i+1))}catch(e){o[pair.slice(0,i)]=pair.slice(i+1)}}
   }
   return o;
+}
+// Only the standard Stremio subtitle extras may reach OpenSubtitles or
+// the cache key. Arbitrary attacker-supplied params would otherwise be
+// forwarded upstream and fragment every cache with junk keys.
+function sanitizeExtra(extra){
+  const allowed={
+    videoHash:v=>/^[A-Za-z0-9_-]{8,64}$/.test(v)?v:null,
+    videoSize:v=>/^\d{1,15}$/.test(v)?v:null,
+    filename:v=>v.replace(/[\x00-\x1f\x7f]/g,'').slice(0,256)||null};
+  const seen=new Set(),out=[];
+  for(const pair of String(extra||'').slice(0,4096).split('&')){
+    const i=pair.indexOf('=');if(i<=0)continue;
+    let k,v;
+    try{k=decodeURIComponent(pair.slice(0,i));v=decodeURIComponent(pair.slice(i+1))}
+    catch(e){continue}
+    if(!allowed[k]||seen.has(k))continue;
+    const clean=allowed[k](v);if(clean===null)continue;
+    seen.add(k);out.push(k+'='+encodeURIComponent(clean));
+  }
+  return out.join('&');
 }
 const normName=s=>String(s||'').toLowerCase().replace(/[^a-z0-9]+/g,' ').trim();
 function scoreCandidate(c,extra,type,id){
@@ -323,14 +436,15 @@ function rankedCandidates(subs,langs,extra,type,id){
 }
 // SRT sanity: enough blocks and a plausible last timestamp, so a
 // forced/partial/trailer file never wins over a full subtitle.
-function srtStats(t){
-  const blocks=parse(t);if(blocks.length<5)return null;
+function srtStatsFromBlocks(blocks){
+  if(blocks.length<5)return null;
   let first=Infinity,last=0;
   for(const b of blocks){const sec=timingSecs(b[0]);if(sec){first=Math.min(first,sec[0]);last=Math.max(last,sec[1])}}
   return {blocks:blocks.length,first,last,perMin:last>0?blocks.length/(last/60):0};
 }
-function plausibleSrt(t,type){
-  const st=srtStats(t);if(!st)return false;
+function srtStats(t){return srtStatsFromBlocks(parse(t))}
+function plausibleStats(st,type){
+  if(!st)return false;
   // Forced/partial files span the whole film with very few blocks;
   // density separates them from real dialogue subtitles.
   // Absurd density = signs/karaoke ASS dump (live Your Name: 17026 blocks,
@@ -339,16 +453,26 @@ function plausibleSrt(t,type){
   if(type==='series')return st.blocks>=60&&st.last>=600&&st.perMin>=3;
   return st.blocks>=150&&st.last>=2400&&st.perMin>=3;
 }
+function plausibleSrt(t,type){return plausibleStats(srtStats(t),type)}
 // Actual-content adjustment: a high-metadata-score forced file must not
 // beat a dense full subtitle.
-function contentScore(t,type){
-  const st=srtStats(t);if(!st)return -1000;
+function contentScoreStats(st,type){
+  if(!st)return -1000;
   let v=0;
   if(st.perMin<2)v-=400;else if(st.perMin<3.5)v-=150;else if(st.perMin>=5)v+=40;
   if(type!=='series'&&st.blocks<150)v-=200;
   if(type==='series'&&st.blocks<60)v-=200;
   if(st.first>900)v-=100; // starts very late: partial/wrong episode
   return v;
+}
+function contentScore(t,type){return contentScoreStats(srtStats(t),type)}
+// Absurd EN source (karaoke/signs dump): translating it would burn
+// dozens of Gemini calls for garbage. Normal films stay far below.
+function enUsable(t){
+  const blocks=parse(t);
+  if(blocks.length>6000)return false;
+  let chars=0;for(const b of blocks){chars+=b[1].length;if(chars>500000)return false}
+  return true;
 }
 // Download scored candidates in batches; highest score that is a
 // plausible COMPLETE subtitle wins. Completeness is relative: a file
@@ -367,7 +491,7 @@ async function validatedCandidates(subs,langs,baseUrl,extra,type,id,limit=4,runt
   const ranked=rankedCandidates(subs,langs,extra,type,id);
   const empty=[];empty.degraded=false;empty.hasGood=false;
   empty.rankedCount=ranked.length;empty.rankedCandidates=ranked;
-  empty.downloadedIds=new Set();
+  empty.downloadedIds=new Set();empty.okCount=0;empty.failures=0;empty.scanned=0;
   if(!ranked.length)return empty;
   // v0.5.6 traffic discipline. The old scan downloaded 16 PT + 8 EN in
   // parallel with up to 2 retry rounds per failure: dozens of requests
@@ -379,7 +503,6 @@ async function validatedCandidates(subs,langs,baseUrl,extra,type,id,limit=4,runt
   // cost is 4 downloads for a PT list (was 16 PT + 8 EN before retries).
   const batchSize=2, maxScan=limit>1?10:6;
   const pool=[];let idx=0,failures=0,scanned=0;
-  const hashOf=t=>crypto.createHash('sha1').update(parse(t).map(b=>b.join('|')).join('\n')).digest('hex');
   while(idx<ranked.length&&idx<maxScan){
     const batch=ranked.slice(idx,idx+batchSize);idx+=batch.length;scanned+=batch.length;
     const results=await mapPool(batch,2,r=>fetchSrtDetailed(r.c,baseUrl));
@@ -388,9 +511,14 @@ async function validatedCandidates(subs,langs,baseUrl,extra,type,id,limit=4,runt
       const {text,status}=results[i];
       if(text){
         empty.downloadedIds.add(String(r.c.id));
-        pool.push({text,cand:r,hash:hashOf(text),
-          total:r.score+contentScore(text,type),plausible:plausibleSrt(text,type),
-          stats:srtStats(text)});
+        // Parse once and drop the full text: retaining up to 10 files
+        // of 5MB per concurrent list request was pure memory pressure;
+        // only hash/stats/score are needed from here on.
+        const blocks=parse(text),stats=srtStatsFromBlocks(blocks);
+        pool.push({cand:r,
+          hash:crypto.createHash('sha1').update(blocks.map(b=>b.join('|')).join('\n')).digest('hex'),
+          total:r.score+contentScoreStats(stats,type),
+          plausible:plausibleStats(stats,type),stats});
       }else{
         failures++;batchFailures++;
         if(status===403||status===429)throttled=true;
@@ -418,6 +546,7 @@ async function validatedCandidates(subs,langs,baseUrl,extra,type,id,limit=4,runt
   }
   out.hasGood=good.length>0;
   out.degraded=failures>0&&out.length<Math.min(limit,ranked.length);
+  out.okCount=pool.length;out.failures=failures;out.scanned=scanned;
   out.rankedCount=ranked.length;
   out.rankedCandidates=ranked;
   out.downloadedIds=empty.downloadedIds;
@@ -446,7 +575,7 @@ function completeOnly(pool,runtimeMin){
 async function bestCandidate(subs,langs,baseUrl,extra,type,id){
   const v=await validatedCandidates(subs,langs,baseUrl,extra,type,id,1);
   if(v.length)console.log('candidato',langs.join('/'),v[0].cand.c.id,'score',Math.round(v[0].total),
-    v[0].cand.why.join(','),v[0].cand.c.movieReleaseName||'');
+    v[0].cand.why.join(','),String(v[0].cand.c.movieReleaseName||'').replace(/\s+/g,' ').slice(0,120));
   return v[0]||null;
 }
 // Cache the OpenSubtitles list for 6h (subtitle catalogues barely
@@ -454,34 +583,49 @@ async function bestCandidate(subs,langs,baseUrl,extra,type,id){
 // spend). Stale entries are kept up to 24h and served if a refresh
 // fails, so a throttled list endpoint degrades to yesterday's list
 // instead of an empty one. Concurrent identical requests share one fetch.
-const runtimeCache=new Map();
+const runtimeCache=new Map(),runtimeInflight=new Map();
 async function runtimeMinutes(type,id){
-  const imdb=id.split(':')[0],k=type+'|'+id,hit=runtimeCache.get(k);
-  if(hit&&Date.now()-hit.at<24*3600*1000)return hit.min;
-  let min=0;
+  const k=type+'|'+id,hit=runtimeCache.get(k);
+  if(hit&&Date.now()-hit.at<hit.ttl){
+    runtimeCache.delete(k);runtimeCache.set(k,hit); // LRU touch
+    return hit.min;
+  }
+  if(!runtimeInflight.has(k))
+    runtimeInflight.set(k,runtimeMinutesInner(type,id,k)
+      .finally(()=>runtimeInflight.delete(k)));
+  return runtimeInflight.get(k);
+}
+async function runtimeMinutesInner(type,id,k){
+  const imdb=id.split(':')[0];
+  const base=(process.env.CINEMETA_BASE_URL||'https://v3-cinemeta.strem.io').replace(/\/$/,'');
+  let min=0,ok=false;
   try{
-    const r=await fetchT(`https://v3-cinemeta.strem.io/meta/${type}/${imdb}.json`,{},4000);
-    if(r.ok){const meta=(await r.json()).meta||{};
+    const r=await fetchT(`${base}/meta/${type}/${imdb}.json`,{},4000);
+    if(r.ok){const meta=(await jsonCapped(r,5*1024*1024)).meta||{};ok=true;
       if(type==='series'&&Array.isArray(meta.videos)){
         const [,se,ep]=id.split(':');
-        const v=meta.videos.find(v=>+v.season===+se&&+v.episode===+ep);
+        const v=meta.videos.find(v=>v&&+v.season===+se&&+v.episode===+ep);
         min=parseInt(v&&v.runtime,10)||0;
       }
       // Series meta.runtime is a series-level figure (live Stranger Things
       // 65min vs 47min episode) - using it as episode floor wrongly put
       // IA first over complete PT. Only episode runtime counts for series.
       if(!min&&type!=='series')min=parseInt(meta.runtime,10)||0;
-    }
+    }else if(r.body)r.body.cancel().catch(()=>{});
   }catch(e){}
-  runtimeCache.set(k,{at:Date.now(),min});
-  if(runtimeCache.size>100)runtimeCache.delete(runtimeCache.keys().next().value);
+  // A transient failure must not disable the completeness floor for
+  // 24h: cache failures for 10 minutes only.
+  cacheSet(runtimeCache,k,{at:Date.now(),min,ttl:ok?24*3600*1000:10*60*1000},100);
   return min;
 }
 const LIST_TTL=6*3600*1000,LIST_STALE=24*3600*1000;
-const listCache=new Map(),listInflight=new Map(),validCache=new Map();
+const listCache=new Map(),listInflight=new Map(),validCache=new Map(),validInflight=new Map();
 async function osList(type,id,extra){
   const k=type+'|'+id+'|'+extra,hit=listCache.get(k);
-  if(hit&&Date.now()-hit.at<LIST_TTL)return hit.subs;
+  if(hit&&Date.now()-hit.at<LIST_TTL){
+    listCache.delete(k);listCache.set(k,hit); // LRU touch
+    return hit.subs;
+  }
   if(!listInflight.has(k))
     listInflight.set(k,osListInner(type,id,extra,k,hit).finally(()=>listInflight.delete(k)));
   return listInflight.get(k);
@@ -501,8 +645,7 @@ async function osListInner(type,id,extra,k,stale){
     try{subs=await openSubtitlesList(type,id,'')}catch(e){console.log('lista falhou',e.message)}
   }
   if(subs.length){
-    listCache.set(k,{at:Date.now(),subs});
-    if(listCache.size>50)listCache.delete(listCache.keys().next().value);
+    cacheSet(listCache,k,{at:Date.now(),subs},50);
     return subs;
   }
   // Refresh failed/empty: serve stale (up to 24h) rather than nothing,
@@ -536,24 +679,45 @@ function decodeSrt(buf,entry){
 // Detailed variant reports the HTTP status so validation can tell a
 // rate limit (403/429/5xx/network: stop asking) from a dead link
 // (404/invalid content: the next candidate may still work).
-async function fetchSrtDetailed(entry,baseUrl,signal){return osSlot(()=>fetchSrtInner(entry,baseUrl,signal))}
+async function fetchSrtDetailed(entry,baseUrl,signal){
+  try{return await osSlot(()=>fetchSrtInner(entry,baseUrl,signal))}
+  catch(e){return {text:null,status:e.code==='QUEUE_FULL'?429:0}}
+}
 async function fetchSrt(entry,baseUrl,signal){return (await fetchSrtDetailed(entry,baseUrl,signal)).text}
 async function fetchSrtInner(entry,baseUrl,signal){
   try{
-    const url=new URL(entry.url,baseUrl).toString();
-    const s=await fetchT(url,signal?{signal}:{},6000);
-    if(!s.ok||!s.body)return {text:null,status:s.status};
-    const chunks=[];let total=0;
-    for await(const chunk of s.body){
-      total+=chunk.length;if(total>5*1024*1024)return {text:null,status:s.status};
-      chunks.push(Buffer.from(chunk));
+    // SSRF guard: candidate URLs come from the upstream list payload.
+    // Server-side downloads must obey the same host allowlist as the
+    // direct URLs handed to players, and redirects are followed
+    // manually so a 302 to an internal address is never fetched.
+    let resolved;
+    try{resolved=new URL(entry.url,baseUrl).toString()}
+    catch(e){return {text:null,status:404}} // dead candidate, try the next
+    let url=directSubUrl({url:resolved});
+    // Blocked by the allowlist = dead candidate (404 semantics), NOT a
+    // network/throttle failure: validation must move on to the next
+    // batch instead of aborting the whole scan.
+    if(!url)return {text:null,status:404};
+    let s=null;
+    for(let hop=0;hop<=3;hop++){
+      s=await fetchT(url,{...(signal?{signal}:{}),redirect:'manual'},6000);
+      if(![301,302,303,307,308].includes(s.status))break;
+      const loc=s.headers.get('location');
+      if(s.body)s.body.cancel().catch(()=>{});
+      if(!loc||hop===3)return {text:null,status:s.status};
+      try{url=directSubUrl({url:new URL(loc,url).toString()})}
+      catch(e){return {text:null,status:404}}
+      if(!url)return {text:null,status:404};
     }
-    let buf=Buffer.concat(chunks);
+    if(!s.ok||!s.body)return {text:null,status:s.status};
+    const buf0=await readCapped(s,5*1024*1024);
+    if(!buf0)return {text:null,status:s.status};
+    let buf=buf0;
     if(buf.length>2&&buf[0]===0x1f&&buf[1]===0x8b)buf=zlib.gunzipSync(buf,{maxOutputLength:5*1024*1024});
     if(buf.length>2&&buf[0]===0x50&&buf[1]===0x4b)return {text:null,status:s.status}; // zip, not srt
     const t=decodeSrt(buf,entry);
     return {text:validSrt(t)?t:null,status:s.status};
-  }catch(e){return {text:null,status:0}}
+  }catch(e){return {text:null,status:e.code==='QUEUE_FULL'?429:0}}
 }
 
 // EN download for the IA entry: ONE retry on throttling, hard bound.
@@ -585,13 +749,14 @@ async function fallbackRanked(subs,langs,base,extra,type,id,excludeId){
     if(!text){
       // Disk cache written during list validation for offered entries.
       const f=path.join(CACHE,cacheKey(type,id,extra,cid)+'.pt.srt');
-      if(!langs.includes('en')&&fs.existsSync(f)){
-        const c=fs.readFileSync(f,'utf8');if(validSrt(c))return {text:c,cand:r,fromDisk:true};
+      if(!langs.includes('en')){
+        const c=readCachedSrt(f);if(c)return {text:c,cand:r,fromDisk:true};
       }
       tried++;
       text=await fetchSrtRetry(r.c,base);
     }
     if(!text)continue;
+    if(langs.includes('en')&&!enUsable(text))continue; // absurd source: never translate
     if(plausibleSrt(text,type))return {text,cand:r};
     if(!backup)backup={text,cand:r};
     if(tried>=2&&backup)break;
@@ -599,20 +764,60 @@ async function fallbackRanked(subs,langs,base,extra,type,id,excludeId){
   return backup;
 }
 function writeCache(file,text){
-  const tmp=file+'.'+process.pid+'.tmp';
+  const tmp=file+'.'+process.pid+'.'+crypto.randomBytes(4).toString('hex')+'.tmp';
   fs.writeFileSync(tmp,text);fs.renameSync(tmp,file);
 }
+// Race- and size-safe disk-cache read (existsSync+statSync could throw
+// if the pruner removed the file in between; a corrupt huge file must
+// not be loaded whole into memory).
+function readCachedSrt(file,maxAgeMs=30*24*3600*1000){
+  try{
+    const st=fs.statSync(file);
+    if(Date.now()-st.mtimeMs>=maxAgeMs||st.size>5*1024*1024)return null;
+    const text=fs.readFileSync(file,'utf8');
+    return validSrt(text)?text:null;
+  }catch(e){return null}
+}
+// Disk cache housekeeping: expired SRTs, orphaned progress files from
+// crashed/failed translations and stale tmp files would otherwise grow
+// without bound. Also cap the number of cached SRTs (oldest first).
+async function pruneCache(){
+  try{
+    const now=Date.now(),srts=[];
+    for(const name of await fs.promises.readdir(CACHE)){
+      const file=path.join(CACHE,name);
+      let st;try{st=await fs.promises.stat(file)}catch(e){continue}
+      if(!st.isFile())continue;
+      const age=now-st.mtimeMs;
+      const expired=(name.endsWith('.pt.srt')&&age>30*24*3600*1000)
+        ||(name.endsWith('.progress.json')&&age>24*3600*1000)
+        ||(name.endsWith('.tmp')&&age>3600*1000);
+      if(expired){await fs.promises.unlink(file).catch(()=>{});continue}
+      if(name.endsWith('.pt.srt'))srts.push({file,mtime:st.mtimeMs});
+    }
+    srts.sort((a,b)=>a.mtime-b.mtime);
+    for(const x of srts.slice(0,Math.max(0,srts.length-500)))
+      await fs.promises.unlink(x.file).catch(()=>{});
+  }catch(e){}
+}
+// Global cap on concurrent IA builds: distinct ids/cands are not
+// deduped by the inflight map, so without this an unauthenticated
+// burst could run unbounded parallel Gemini translations (quota and
+// memory). Cache hits bypass the queue.
+const translateSlot=makeSemaphore(2,6,5*60*1000);
 // IA entry only: PT entries are direct OpenSubtitles URLs and never
 // reach this code. Downloads the best EN candidate (bounded: chosen
 // candidate, then up to 3 ranked fallbacks, 1 retry each) and
 // translates with Gemini. Result cached on disk 30 days.
 async function buildSrt(type,id,extra,key,onSource,candId){
   const file=path.join(CACHE,key+'.pt.srt');
-  if(fs.existsSync(file)&&Date.now()-fs.statSync(file).mtimeMs<30*24*3600*1000){
-    const cached=fs.readFileSync(file,'utf8');
-    if(validSrt(cached))return cached;
-    try{fs.unlinkSync(file)}catch(e){}
-  }
+  const cached=readCachedSrt(file);
+  if(cached)return cached;
+  return translateSlot(()=>buildSrtInner(type,id,extra,key,onSource,candId,file));
+}
+async function buildSrtInner(type,id,extra,key,onSource,candId,file){
+  const cached=readCachedSrt(file); // another build may have finished queued
+  if(cached)return cached;
   const t0=Date.now();
   const base=(process.env.OPENSUBTITLES_ADDON||'https://opensubtitles-v3.strem.io').replace(/\/$/,'');
   const subs=await osList(type,id,extra);
@@ -621,6 +826,7 @@ async function buildSrt(type,id,extra,key,onSource,candId){
     const enId=String(candId).slice(3);
     const entry=subs.find(c=>String(c.id)===enId&&['en','eng'].includes(String(c.lang||'').toLowerCase()));
     if(entry)en=await fetchSrtRetry(entry,base);
+    if(en&&!enUsable(en)){console.log('candidato IA absurdo, a tentar outros EN',candId,id);en=null}
     if(!en)console.log('candidato IA falhou, a tentar outros EN',candId,id);
   }
   if(!en&&process.env.SUBTITLE_SOURCE_URL){
@@ -628,8 +834,10 @@ async function buildSrt(type,id,extra,key,onSource,candId){
     const url=process.env.SUBTITLE_SOURCE_URL.replace('{imdb}',imdb)
       .replace('{season}',season||'').replace('{episode}',episode||'');
     try{const r=await fetchT(url);if(r.ok){
-      const t=decodeSrt(Buffer.from(await r.arrayBuffer()),null);
-      if(validSrt(t))en=t;}}catch(e){}
+      const buf=await readCapped(r,5*1024*1024);
+      if(buf){const t=decodeSrt(buf,null);
+        if(validSrt(t)&&enUsable(t))en=t;}}
+      else if(r.body)r.body.cancel().catch(()=>{})}catch(e){}
   }
   if(!en){
     const chosen=candId&&String(candId).startsWith('ia:')?String(candId).slice(3):null;
@@ -641,13 +849,14 @@ async function buildSrt(type,id,extra,key,onSource,candId){
   console.log('inglesa obtida',id,Date.now()-t0,'ms, a traduzir');
   const translated=await translateSrt(en,key);
   if(!validSrt(translated))throw new Error('tradução inválida');
-  writeCache(file,translated);
+  // A full/read-only disk must not fail a translation that succeeded.
+  try{writeCache(file,translated)}catch(e){console.log('cache escrita falhou',e.message)}
   console.log('pronta',id,Date.now()-t0,'ms');
   return translated;
 }
 function cacheKey(type,id,extra,candId){
   const suffix=extra?'-'+crypto.createHash('sha1').update(extra).digest('hex').slice(0,10):'';
-  return (type+'-'+id).replace(/[^a-zA-Z0-9-]/g,'_')+suffix+(candId?'-c'+String(candId).replace(/[^a-zA-Z0-9]/g,''):'')+'-v7';
+  return (type+'-'+id).replace(/[^a-zA-Z0-9-]/g,'_')+suffix+(candId?'-c'+String(candId).replace(/[^a-zA-Z0-9]/g,'').slice(0,64):'')+'-v7';
 }
 // In-flight dedupe for IA translations (concurrent picks share one).
 const inflight=new Map();
@@ -673,21 +882,28 @@ function directSubUrl(c){
       try{if(u.origin===new URL(process.env.OPENSUBTITLES_ADDON).origin)return u.toString()}catch(e){}
     }
     if(u.protocol!=='https:')return null;
+    if(u.port&&u.port!=='443')return null;
     if(!/(^|\.)strem\.io$/i.test(u.hostname)&&!/(^|\.)opensubtitles\.org$/i.test(u.hostname))return null;
+    u.username='';u.password=''; // never propagate embedded credentials
     return u.toString();
   }catch(e){return null}
 }
-const ID_RE=/^tt\d+(?::\d+:\d+)?$/;
+const ID_RE=/^tt\d{1,12}(?::\d{1,4}:\d{1,4})?$/;
 const server=http.createServer(async(req,res)=>{
-  const url=new URL(req.url,'http://x');
   const cors={'Access-Control-Allow-Origin':'*',
     'Access-Control-Allow-Methods':'GET,HEAD,OPTIONS',
     'Access-Control-Allow-Headers':'*'};
   const send=(code,type,body,cache)=>{
     res.writeHead(code,{'Content-Type':type,...cors,
+      'X-Content-Type-Options':'nosniff',
       'Cache-Control':cache||'no-store'});
     res.end(req.method==='HEAD'?undefined:body);
   };
+  // A malformed request target (e.g. OPTIONS *) used to throw here,
+  // outside any try/catch, and crash the whole process.
+  let url;
+  try{url=new URL(req.url,'http://x')}
+  catch(e){return send(400,'text/plain','bad request')}
   try{
     if(req.method==='OPTIONS'){res.writeHead(204,cors);return res.end()}
     if(req.method!=='GET'&&req.method!=='HEAD')return send(405,'text/plain','method not allowed');
@@ -701,8 +917,10 @@ const server=http.createServer(async(req,res)=>{
     // exact-release matching, but must not pollute the id or the SRT URL.
     let m=url.pathname.match(/^\/subtitles\/(movie|series)\/([^/]+)(?:\/(.+))?\.json$/);
     if(m){
-      let type=m[1];const id=decodeURIComponent(m[2]);let extra=m[3]||''; // raw extra: values decoded per-component
-      if(extra.length>512)extra='';
+      let type=m[1],id;
+      try{id=decodeURIComponent(m[2])}
+      catch(e){return send(200,'application/json',JSON.stringify({subtitles:[]}))}
+      let extra=sanitizeExtra(m[3]||'');
       if(id.includes(':'))type='series';else if(type==='series')type='movie';
       if(!ID_RE.test(id))return send(200,'application/json',JSON.stringify({subtitles:[]}));
       const host=/^[a-z0-9.-]+(?::\d+)?$/i.test(req.headers.host||'')?req.headers.host:'localhost';
@@ -727,26 +945,61 @@ const server=http.createServer(async(req,res)=>{
       // downloads fail - never an empty list while PT exists.
       const vk=type+'|'+id+'|'+extra;
       let picked=validCache.get(vk);
-      if(!picked||Date.now()-picked.at>(picked.validated?LIST_TTL:3600*1000)){
-        const base=(process.env.OPENSUBTITLES_ADDON||'https://opensubtitles-v3.strem.io').replace(/\/$/,'');
-        const v=await validatedCandidates(subs,['por','pob'],base,extra,type,id,4,runtimeMin).catch(()=>null);
-        const good=v&&v.hasGood?v.map(x=>x.cand):[];
-        picked={at:Date.now(),list:good.length?good:ptRanked.slice(0,4),validated:good.length>0,incomplete:!good.length&&ptRanked.length>0&&runtimeMin>0};
-        if(picked.incomplete)console.log('PT incompleto vs runtime',id,runtimeMin,'min - IA primeiro');
-        if(picked.validated||picked.incomplete){validCache.set(vk,picked);if(validCache.size>50)validCache.delete(validCache.keys().next().value)}
+      if(picked&&Date.now()-picked.at<(picked.ttl||LIST_TTL)){
+        validCache.delete(vk);validCache.set(vk,picked); // LRU touch
+      }else{
+        // Dedupe concurrent validation of the same list: without this,
+        // N parallel player/prefetch requests each downloaded up to
+        // 10 candidates, bursting straight into the rate limit.
+        if(!validInflight.has(vk)){
+          const stale=picked;
+          validInflight.set(vk,(async()=>{
+            const base=(process.env.OPENSUBTITLES_ADDON||'https://opensubtitles-v3.strem.io').replace(/\/$/,'');
+            const v=await validatedCandidates(subs,['por','pob'],base,extra,type,id,4,runtimeMin).catch(()=>null);
+            const good=v&&v.hasGood?v.map(x=>x.cand):[];
+            let p;
+            if(good.length){
+              p={at:Date.now(),list:good,validated:true,incomplete:false,ttl:LIST_TTL};
+            }else if(stale&&stale.validated){
+              // Refresh throttled/failed: keep serving the previously
+              // validated pick, retry validation in 10 minutes.
+              p={...stale,at:Date.now(),ttl:10*60*1000};
+            }else{
+              const incomplete=ptRanked.length>0&&runtimeMin>0;
+              // "Incomplete" is only confirmed (6h cache) when downloads
+              // actually succeeded and none was complete. A throttled
+              // validation proves nothing: cache the metadata fallback
+              // for 10 minutes so repeat list requests stop hammering
+              // OpenSubtitles, then re-validate.
+              const confirmed=incomplete&&v&&v.failures===0&&v.okCount>0;
+              p={at:Date.now(),list:ptRanked.slice(0,4),validated:false,
+                incomplete,ttl:confirmed?LIST_TTL:10*60*1000};
+              if(incomplete)console.log('PT incompleto vs runtime',id,runtimeMin,'min - IA primeiro');
+            }
+            cacheSet(validCache,vk,p,50);
+            return p;
+          })().finally(()=>validInflight.delete(vk)));
+        }
+        picked=await validInflight.get(vk);
       }
-      const entries=[];
-      for(const r of picked.list){
+      const entries=[],seenEntry=new Set();
+      // Backfill from the full ranking if a picked candidate's direct
+      // URL is not on an allowed host, instead of offering fewer PT.
+      for(const r of [...picked.list,...ptRanked]){
         if(entries.length>=4)break;
+        const cid=String(r.c.id);
+        if(seenEntry.has(cid))continue;
         const direct=directSubUrl(r.c);
         if(!direct)continue;
+        seenEntry.add(cid);
         entries.push({id:'legendas-ia-pt'+(entries.length+1),url:direct,lang:'por'});
       }
       // IA entry from the best-ranked EN candidate (ranking only, zero
       // EN traffic now). Translation starts only if the user picks it.
       let iaCandId=null;
       if(process.env.GEMINI_API_KEY){
-        const enRanked=rankedCandidates(subs,['en'],extra,type,id);
+        const enRanked=rankedCandidates(subs,['en'],extra,type,id)
+          .filter(r=>/^[A-Za-z0-9_-]{1,64}$/.test(String(r.c.id)));
         if(enRanked.length)iaCandId='ia:'+enRanked[0].c.id;
       }
       if(iaCandId){if(picked.incomplete)entries.unshift(iaEntry(iaCandId));else entries.push(iaEntry(iaCandId))}
@@ -756,38 +1009,50 @@ const server=http.createServer(async(req,res)=>{
     }
     m=url.pathname.match(/^\/srt\/(movie|series)\/([^/]+)\.srt$/);
     if(m){
-      let type=m[1];const id=decodeURIComponent(m[2]);let extra=url.searchParams.get('x')||'';const cand=url.searchParams.get('cand')||'';
-      if(extra.length>512)extra='';
+      let type=m[1],id;
+      try{id=decodeURIComponent(m[2])}
+      catch(e){return send(404,'text/plain','not found')}
+      let extra=sanitizeExtra(url.searchParams.get('x')||'');
+      let cand=url.searchParams.get('cand')||'';
+      // Unbounded cand flowed into cache filenames (ENAMETOOLONG 500s)
+      // and inflight keys; only the shapes we issue are accepted.
+      if(cand&&!/^(ia:)?[A-Za-z0-9_-]{1,64}$/.test(cand))cand='';
       if(id.includes(':'))type='series';else if(type==='series')type='movie';
       if(!ID_RE.test(id))return send(404,'text/plain','not found');
+      const srtHeaders={'Content-Type':'application/x-subrip; charset=utf-8',...cors,
+        'X-Content-Type-Options':'nosniff',
+        'Cache-Control':'public, max-age=86400',
+        'Content-Disposition':'inline; filename="legendas-pt.srt"'};
       if(cand.startsWith('ia:')){
+        if(req.method==='HEAD'){
+          // A HEAD probe must not start a paid translation.
+          res.writeHead(200,srtHeaders);
+          return res.end();
+        }
         const srt=await getSrt(type,id,extra,cand);
-        res.writeHead(200,{'Content-Type':'application/x-subrip; charset=utf-8',...cors,
-          'Cache-Control':'public, max-age=86400',
-          'Content-Disposition':'inline; filename="legendas-pt.srt"'});
-        return res.end(req.method==='HEAD'?undefined:srt);
+        res.writeHead(200,srtHeaders);
+        return res.end(srt);
       }
       // Legacy PT pick (player cached a v<=0.5.6 proxy URL) or no cand:
       // serve a cleaned disk-cached file if one exists, otherwise
       // 302-redirect to the direct OpenSubtitles URL. NEVER proxy-
       // download PT here - that retry loop is what timed out live.
       const file=path.join(CACHE,cacheKey(type,id,extra,cand||undefined)+'.pt.srt');
-      if(cand&&fs.existsSync(file)&&Date.now()-fs.statSync(file).mtimeMs<30*24*3600*1000){
-        const cached=fs.readFileSync(file,'utf8');
-        if(validSrt(cached)){
-          res.writeHead(200,{'Content-Type':'application/x-subrip; charset=utf-8',...cors,
-            'Cache-Control':'public, max-age=86400',
-            'Content-Disposition':'inline; filename="legendas-pt.srt"'});
+      if(cand){
+        const cached=readCachedSrt(file);
+        if(cached){
+          res.writeHead(200,srtHeaders);
           return res.end(req.method==='HEAD'?undefined:cached);
         }
       }
       const subs=await osList(type,id,extra);
       let target=cand?subs.find(c=>String(c.id)===cand&&['por','pob'].includes(String(c.lang||'').toLowerCase())):null;
-      if(!target){ // expired/unknown cand: best-ranked PT, never a ghost error
+      let direct=target&&directSubUrl(target);
+      if(!direct){ // expired/unknown/blocked cand: best-ranked PT with a
+        // usable direct URL, never a ghost error
         const ranked=rankedCandidates(subs,['por','pob'],extra,type,id);
-        target=ranked.length?ranked[0].c:null;
+        for(const r of ranked){direct=directSubUrl(r.c);if(direct){target=r.c;break}}
       }
-      const direct=target&&directSubUrl(target);
       if(!direct)return send(404,'text/plain','sem legenda portuguesa');
       console.log('srt PT redirect direto',id,'cand',cand||'(melhor)');
       res.writeHead(302,{Location:direct,...cors,'Cache-Control':'public, max-age=3600'});
@@ -795,9 +1060,24 @@ const server=http.createServer(async(req,res)=>{
     }
     send(404,'text/plain','not found');
   }catch(e){
-    console.log('erro',req.url,e.message||e);
-    send(500,'text/plain',String(e.message||e));
+    console.log('erro',String(req.url).replace(/\s+/g,' ').slice(0,200),e.message||e);
+    // Never leak internal error text (paths, upstream details) to clients.
+    if(e.code==='QUEUE_FULL')return send(503,'text/plain','serviço ocupado, tenta outra vez');
+    if(!res.headersSent)send(500,'text/plain','erro interno');
+    else res.end();
   }
 });
-if(require.main===module)server.listen(PORT,()=>console.log('Legendas Português por IA v'+manifest.version,'on',PORT));
+// Slow-loris / socket bounds; requestTimeout must still allow a full
+// IA translation (deadline 10min) to finish on its GET.
+server.headersTimeout=30000;
+server.requestTimeout=15*60*1000;
+server.keepAliveTimeout=5000;
+server.maxConnections=256;
+server.on('error',e=>console.log('server erro',e.message));
+if(require.main===module){
+  pruneCache();
+  const pruneTimer=setInterval(pruneCache,3600*1000);
+  if(pruneTimer.unref)pruneTimer.unref();
+  server.listen(PORT,()=>console.log('Legendas Português por IA v'+manifest.version,'on',PORT));
+}
 module.exports={scoreCandidate,rankedCandidates,plausibleSrt,srtStats,contentScore,cleanSrt,parse,validSrt,extraParams,manifest,validatedCandidates,completeOnly};
