@@ -1,4 +1,4 @@
-// Legendas Português por IA v0.6.2 - Stremio/Nuvio addon (no dependencies, Node 18+)
+// Legendas Português por IA v0.6.4 - Stremio/Nuvio addon (no dependencies, Node 18+)
 // v0.6.1 code-review hardening: server-side subtitle downloads now use
 // the same host allowlist as direct URLs (no SSRF via a poisoned list
 // payload or redirect), malformed request targets no longer crash the
@@ -32,12 +32,12 @@ const PORT=process.env.PORT||7000, CACHE=path.join(__dirname,'cache');
 const CONCURRENCY=Math.max(1,Math.min(4,+process.env.TRANSLATE_CONCURRENCY||2));
 const CHUNK=100;
 fs.mkdirSync(CACHE,{recursive:true});
-const manifest={id:'org.legendas.ia',version:'0.6.3',name:'Legendas Português por IA',
+const manifest={id:'org.legendas.ia',version:'0.6.4',name:'Legendas Português por IA',
   description:'Legenda portuguesa existente ou tradução IA do inglês para português europeu',
   resources:[{name:'subtitles',types:['movie','series'],idPrefixes:['tt']}],
   types:['movie','series'],idPrefixes:['tt'],catalogs:[],behaviorHints:{configurable:false}};
 const sleep=ms=>new Promise(r=>setTimeout(r,ms));
-const UA='Mozilla/5.0 (compatible; LegendasPortuguesIA/0.6.2)';
+const UA='Mozilla/5.0 (compatible; LegendasPortuguesIA/0.6.4)';
 // Bounded semaphore with slot transfer: the woken waiter inherits the
 // slot (inFlight is not decremented first), so a new arrival can never
 // sneak in between wake and resume and exceed the cap. Queue length
@@ -896,11 +896,12 @@ function directSubUrl(c){
 // 429/5xx. Entries are direct provider URLs; main PT ranking unchanged.
 const extraCache=new Map(),extraInflight=new Map();
 let gestdownBackoffUntil=0,subdlBackoffUntil=0;
-function extraRace(p,ms=2500){
+const subdlDiag={lastAt:null,lastStatus:'never',lastError:null,lastCount:0,lastUsable:0,lastZipOnly:0};
+function extraRace(p,ms=6000){
   return Promise.race([p.catch(()=>[]),sleep(ms).then(()=>[])]);
 }
 async function extraJson(url,headers){
-  const r=await fetchT(url,{headers:{Accept:'application/json',...headers}},6000);
+  const r=await fetchT(url,{headers:{Accept:'application/json',...headers}},8000);
   if(!r.ok){if(r.body)r.body.cancel().catch(()=>{});
     const e=new Error('extra '+r.status);e.status=r.status;
     const ra=r.headers.get('retry-after');
@@ -960,53 +961,73 @@ async function gestdownInner(type,id,extra){
   }
   return [];
 }
+function subdlLang(v,fallback){
+  const x=String(v||'').trim().toUpperCase().replace(/[\s-]+/g,'_');
+  if(x==='PT'||x==='POR'||x==='PORTUGUESE'||x==='PORTUGUES'||x==='PT_PT')return 'PT';
+  if(x==='BR_PT'||x==='PT_BR'||x==='POB'||x.includes('BRAZIL')||x.includes('BRASIL'))return 'BR_PT';
+  return fallback||null;
+}
 async function subdlInner(type,id,extra){
   const key=process.env.SUBDL_API_KEY;
-  if(!key||Date.now()<subdlBackoffUntil)return [];
+  const done=(list,status,error,count,zipOnly)=>{
+    subdlDiag.lastAt=new Date().toISOString();subdlDiag.lastStatus=status;
+    subdlDiag.lastError=error?String(error).slice(0,160):null;
+    subdlDiag.lastCount=count||0;subdlDiag.lastUsable=list.length;subdlDiag.lastZipOnly=zipOnly||0;
+    list.ok=status==='ok';return list;
+  };
+  if(!key)return done([],'no-key');
+  if(Date.now()<subdlBackoffUntil)return done([],'backoff','backoff until '+new Date(subdlBackoffUntil).toISOString());
   const [imdb,se,ep]=id.split(':');
   const base=(process.env.SUBDL_BASE_URL||'https://api.subdl.com').replace(/\/$/,'');
-  const q=new URLSearchParams({api_key:key,imdb_id:imdb,languages:'PT,BR_PT',
-    subs_per_page:'30',unpack:'1',releases:'1',client:'stremio',type:type==='series'?'tv':'movie'});
-  if(type==='series'){q.set('season_number',String(+se));q.set('episode_number',String(+ep))}
-  let d;
-  try{d=await extraJson(`${base}/api/v1/subtitles?${q}`)}
-  catch(e){
-    if(e.status===429||e.status>=500||e.status===401||e.status===403)
-      subdlBackoffUntil=Date.now()+Math.min(3600000,Math.max(60000,e.retryMs||300000));
-    return [];
-  }
-  if(d&&d.status===false){console.log('subdl erro',String(d.error||'').slice(0,120));return []}
-  const rows=[];
-  for(const s of (Array.isArray(d.subtitles)?d.subtitles:[]).slice(0,60)){
-    if(!s)continue;
-    if(type==='series'&&s.season!=null&&+s.season!==+se)continue;
-    if(type==='series'&&s.episode!=null&&+s.episode!==+ep&&!s.full_season)continue;
-    const files=Array.isArray(s.unpack_files)?s.unpack_files:[];
-    // Prefer the exact episode file inside a season pack.
-    const epRe=new RegExp('s0?'+(+se)+'e0?'+(+ep)+'\\b','i');
-    const file=files.find(f=>f&&epRe.test(String(f.name||f.file_name||'')))
-      ||files.find(f=>f&&/\.srt$/i.test(String(f.name||f.file_name||'')))
-      ||files[0];
-    // Real API: top-level subtitle has no lang field; language is on
-    // unpack_files[].language (docs example). Fall back to top-level.
-    const lang=String(s.lang||s.language||(file&&file.language)||'').toUpperCase();
-    const isPT=lang==='PT',isBR=lang==='BR_PT'||lang==='PT_BR';
-    if(!isPT&&!isBR)continue;
-    let raw=file&&(file.url||file.download_url);
-    if(!raw&&s.url&&!/\.zip($|\?)/i.test(s.url))raw=s.url;
-    if(!raw)continue;
-    let u;
-    try{u=new URL(raw.startsWith('http')?raw:'https://dl.subdl.com'+(raw.startsWith('/')?raw:'/'+raw))}
-    catch(e){continue}
-    const testOrigin=process.env.SUBDL_BASE_URL&&u.origin===new URL(base).origin;
-    if(u.protocol!=='https:'&&!testOrigin)continue;
-    if(!/(^|\.)subdl\.com$/i.test(u.hostname)&&!testOrigin)continue;
-    u.username='';u.password='';
-    let score=(isPT?0:-200)+(s.hi?-250:0)+versionScore(s.release_name,extra);
-    const fps=parseFloat(s.fps)||0;
-    if(Math.abs(fps-23.976)<0.01)score+=80;else if(fps===25)score-=80;
-    rows.push({url:u.toString(),score});
-  }
+  const rows=[];let total=0,zipOnly=0,lastErr=null,anyOk=false;
+  // Query PT and BR_PT separately: top-level rows carry no language
+  // field (docs example), and unpack_files only exists for packs, so
+  // a combined query left lang unknown and every row was dropped.
+  await Promise.all(['PT','BR_PT'].map(async qlang=>{
+    const q=new URLSearchParams({api_key:key,imdb_id:imdb,languages:qlang,
+      subs_per_page:'30',unpack:'1',releases:'1',client:'stremio',type:type==='series'?'tv':'movie'});
+    if(type==='series'){q.set('season_number',String(+se));q.set('episode_number',String(+ep))}
+    let d;
+    try{d=await extraJson(`${base}/api/v1/subtitles?${q}`)}
+    catch(e){
+      lastErr='http '+(e.status||e.message||'erro');
+      if(e.status===429||e.status>=500||e.status===401||e.status===403)
+        subdlBackoffUntil=Date.now()+Math.min(3600000,Math.max(60000,e.retryMs||300000));
+      return;
+    }
+    if(!d||d.status===false){lastErr=String((d&&d.error)||'status false');return}
+    anyOk=true;
+    for(const s of (Array.isArray(d.subtitles)?d.subtitles:[]).slice(0,60)){
+      if(!s)continue;total++;
+      if(type==='series'&&s.season!=null&&+s.season!==+se)continue;
+      if(type==='series'&&s.episode!=null&&+s.episode!==+ep&&!s.full_season)continue;
+      const files=(Array.isArray(s.unpack_files)?s.unpack_files:[])
+        .filter(f=>f&&(f.url||f.download_url)
+          &&subdlLang(f.language,qlang)===qlang
+          &&(type!=='series'||f.episode==null||+f.episode===+ep)
+          &&!/^(zip|rar|7z)$/i.test(String(f.format||'')));
+      const epRe=new RegExp('s0?'+(+se)+'e0?'+(+ep)+'\\b','i');
+      const file=files.find(f=>epRe.test(String(f.name||f.file_name||'')))
+        ||files.find(f=>/\.(srt|vtt)$/i.test(String(f.name||f.file_name||''))||/^(srt|vtt)$/i.test(String(f.format||'')))
+        ||files[0];
+      const lang=subdlLang(s.lang||s.language||(file&&file.language),qlang);
+      if(lang!==qlang)continue;
+      let raw=file&&(file.url||file.download_url);
+      if(!raw&&s.url&&!/\.(zip|rar|7z)($|\?)/i.test(s.url))raw=s.url;
+      if(!raw){zipOnly++;continue}
+      let u;
+      try{u=new URL(String(raw).startsWith('http')?raw:'https://dl.subdl.com'+(String(raw).startsWith('/')?raw:'/'+raw))}
+      catch(e){continue}
+      const testOrigin=process.env.SUBDL_BASE_URL&&u.origin===new URL(base).origin;
+      if(u.protocol!=='https:'&&!testOrigin)continue;
+      if(!/(^|\.)subdl\.com$/i.test(u.hostname)&&!testOrigin)continue;
+      u.username='';u.password='';
+      let score=(lang==='PT'?0:-200)+((s.hi||(file&&file.hi))?-250:0)+versionScore(s.release_name||(file&&file.release_name),extra);
+      const fps=parseFloat(s.fps)||0;
+      if(Math.abs(fps-23.976)<0.01)score+=80;else if(fps===25)score-=80;
+      rows.push({url:u.toString(),score,lang});
+    }
+  }));
   rows.sort((a,b)=>b.score-a.score);
   const seen=new Set(),out=[];
   for(const r of rows){
@@ -1014,10 +1035,14 @@ async function subdlInner(type,id,extra){
     out.push({id:'legendas-ia-sd'+(out.length+1),url:r.url,lang:'por'});
     if(out.length>=2)break;
   }
-  return out;
+  if(!anyOk)return done(out,'error',lastErr||'sem resposta',total,zipOnly);
+  return done(out,out.length?'ok':(zipOnly?'zip-only':'empty'),lastErr,total,zipOnly);
 }
 function extraEntries(type,id,extra){
-  const k=type+'|'+id+'|'+extra+'|'+(process.env.SUBDL_API_KEY?'sd':'nosd');
+  // Cache key carries the build version: a deploy invalidates every
+  // cached extra list, so a negative result from an older build (or
+  // from before the SubDL key existed) can never persist.
+  const k=manifest.version+'|'+type+'|'+id+'|'+extra+'|'+(process.env.SUBDL_API_KEY?'sd':'nosd');
   const hit=extraCache.get(k);
   if(hit&&Date.now()-hit.at<hit.ttl)return Promise.resolve(hit.list);
   if(!extraInflight.has(k)){
@@ -1026,7 +1051,11 @@ function extraEntries(type,id,extra){
         gestdownInner(type,id,extra).catch(()=>[]),
         subdlInner(type,id,extra).catch(()=>[])]);
       const list=[...gd,...sd];
-      cacheSet(extraCache,k,{at:Date.now(),list,ttl:list.length?LIST_TTL:3600000},50);
+      // Long cache only when SubDL actually answered ok (or is not
+      // configured). A SubDL error/empty masked by Gestdown entries
+      // used to be cached 6h; now it retries in 10 minutes.
+      const sdOk=!process.env.SUBDL_API_KEY||sd.ok;
+      cacheSet(extraCache,k,{at:Date.now(),list,ttl:(list.length&&sdOk)?LIST_TTL:600000},50);
       if(list.length)console.log('fontes extra',id,list.map(x=>x.id).join(','));
       return list;
     })().finally(()=>extraInflight.delete(k)));
@@ -1054,7 +1083,8 @@ const server=http.createServer(async(req,res)=>{
     if(req.method!=='GET'&&req.method!=='HEAD')return send(405,'text/plain','method not allowed');
     if(url.pathname==='/'||url.pathname==='/health')
       return send(200,'application/json',JSON.stringify({ok:true,service:'Legendas Português por IA',
-        version:manifest.version,geminiConfigured:Boolean(process.env.GEMINI_API_KEY),subdlConfigured:Boolean(process.env.SUBDL_API_KEY)}));
+        version:manifest.version,geminiConfigured:Boolean(process.env.GEMINI_API_KEY),subdlConfigured:Boolean(process.env.SUBDL_API_KEY),
+        subdl:{...subdlDiag,backoffUntil:subdlBackoffUntil>Date.now()?new Date(subdlBackoffUntil).toISOString():null}}));
     if(url.pathname==='/manifest.json')
       return send(200,'application/json',JSON.stringify(manifest),'public, max-age=300');
     // Stremio shape: /subtitles/{type}/{id}[/{extra}].json
@@ -1226,4 +1256,4 @@ if(require.main===module){
   if(pruneTimer.unref)pruneTimer.unref();
   server.listen(PORT,()=>console.log('Legendas Português por IA v'+manifest.version,'on',PORT));
 }
-module.exports={extraEntries,gestdownInner,subdlInner,scoreCandidate,rankedCandidates,plausibleSrt,srtStats,contentScore,cleanSrt,parse,validSrt,extraParams,manifest,validatedCandidates,completeOnly};
+module.exports={extraEntries,gestdownInner,subdlInner,subdlDiag,scoreCandidate,rankedCandidates,plausibleSrt,srtStats,contentScore,cleanSrt,parse,validSrt,extraParams,manifest,validatedCandidates,completeOnly};
