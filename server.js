@@ -1,4 +1,15 @@
-// Legendas Português por IA v0.6.6 - Stremio/Nuvio addon (no dependencies, Node 18+)
+// Legendas Português por IA v0.6.7 - Stremio/Nuvio addon (no dependencies, Node 18+)
+// v0.6.7 audit fixes (50 fresh titles, 195 non-IA entries opened, all
+// 200, no halves): short films (<45min) no longer fail absolute
+// plausibility thresholds and put IA first over complete PT; raw
+// mojibake / ad-heavy / HI-heavy direct PT files are penalised in
+// validation (direct URLs cannot be cleaned, and decodeSrt repair was
+// masking player-visible mojibake); series completeness floor now
+// uses 0.8x series runtime (Cinemeta episodes carry no runtime, so
+// the floor never applied to series); failed extra downloads are
+// negative-cached 10min with SubDL download backoff + drop-reason
+// diag (sd survived validation in 0/50 titles and every list retry
+// re-downloaded); IA pick with no EN source is 404, not 500.
 // v0.6.6 audit fixes: validated PT picks are no longer backfilled with
 // unvalidated halves/absurd dumps; Gestdown/SubDL extras are content-
 // validated (broken/empty/half/duplicate dropped, Gestdown proxied for
@@ -40,12 +51,12 @@ const PORT=process.env.PORT||7000, CACHE=path.join(__dirname,'cache');
 const CONCURRENCY=Math.max(1,Math.min(4,+process.env.TRANSLATE_CONCURRENCY||2));
 const CHUNK=100;
 fs.mkdirSync(CACHE,{recursive:true});
-const manifest={id:'org.legendas.ia',version:'0.6.6',name:'Legendas Português por IA',
+const manifest={id:'org.legendas.ia',version:'0.6.7',name:'Legendas Português por IA',
   description:'Legenda portuguesa existente ou tradução IA do inglês para português europeu',
   resources:[{name:'subtitles',types:['movie','series'],idPrefixes:['tt']}],
   types:['movie','series'],idPrefixes:['tt'],catalogs:[],behaviorHints:{configurable:false}};
 const sleep=ms=>new Promise(r=>setTimeout(r,ms));
-const UA='Mozilla/5.0 (compatible; LegendasPortuguesIA/0.6.6)';
+const UA='Mozilla/5.0 (compatible; LegendasPortuguesIA/0.6.7)';
 // Bounded semaphore with slot transfer: the woken waiter inherits the
 // slot (inFlight is not decremented first), so a new arrival can never
 // sneak in between wake and resume and exceed the cap. Queue length
@@ -451,8 +462,15 @@ function srtStatsFromBlocks(blocks){
   return {blocks:blocks.length,first,last,perMin:last>0?blocks.length/(last/60):0};
 }
 function srtStats(t){return srtStatsFromBlocks(parse(t))}
-function plausibleStats(st,type){
+function plausibleStats(st,type,runtimeMin){
   if(!st)return false;
+  // Short films: absolute thresholds (150 blocks / 40min span) reject
+  // every complete subtitle of a <45min film, which put IA first over
+  // good PT (live La Jetee 28min, Un chien andalou 17min silent).
+  // Judge against the known runtime instead; density floor is low
+  // because silent/near-silent shorts legitimately have ~1 block/min.
+  if(type!=='series'&&runtimeMin>0&&runtimeMin<45)
+    return st.blocks>=10&&st.last>=runtimeMin*60*0.7&&st.perMin>=0.5&&st.perMin<=30;
   // Forced/partial files span the whole film with very few blocks;
   // density separates them from real dialogue subtitles.
   // Absurd density = signs/karaoke ASS dump (live Your Name: 17026 blocks,
@@ -461,14 +479,15 @@ function plausibleStats(st,type){
   if(type==='series')return st.blocks>=60&&st.last>=600&&st.perMin>=3;
   return st.blocks>=150&&st.last>=2400&&st.perMin>=3;
 }
-function plausibleSrt(t,type){return plausibleStats(srtStats(t),type)}
+function plausibleSrt(t,type,runtimeMin){return plausibleStats(srtStats(t),type,runtimeMin)}
 // Actual-content adjustment: a high-metadata-score forced file must not
 // beat a dense full subtitle.
-function contentScoreStats(st,type){
+function contentScoreStats(st,type,runtimeMin){
   if(!st)return -1000;
   let v=0;
-  if(st.perMin<2)v-=400;else if(st.perMin<3.5)v-=150;else if(st.perMin>=5)v+=40;
-  if(type!=='series'&&st.blocks<150)v-=200;
+  const shortFilm=type!=='series'&&runtimeMin>0&&runtimeMin<45;
+  if(!shortFilm){if(st.perMin<2)v-=400;else if(st.perMin<3.5)v-=150;else if(st.perMin>=5)v+=40}
+  if(type!=='series'&&!shortFilm&&st.blocks<150)v-=200;
   if(type==='series'&&st.blocks<60)v-=200;
   if(st.first>900)v-=100; // starts very late: partial/wrong episode
   return v;
@@ -516,17 +535,27 @@ async function validatedCandidates(subs,langs,baseUrl,extra,type,id,limit=4,runt
     const results=await mapPool(batch,2,r=>fetchSrtDetailed(r.c,baseUrl));
     let batchFailures=0,throttled=false;
     batch.forEach((r,i)=>{
-      const {text,status}=results[i];
+      const {text,status,mojibake}=results[i];
       if(text){
         empty.downloadedIds.add(String(r.c.id));
         // Parse once and drop the full text: retaining up to 10 files
         // of 5MB per concurrent list request was pure memory pressure;
         // only hash/stats/score are needed from here on.
         const blocks=parse(text),stats=srtStatsFromBlocks(blocks);
+        // Direct PT URLs cannot be cleaned server-side, so content
+        // defects the player WILL see must cost ranking here: raw
+        // mojibake (decodeSrt repairs it for validation, masking it),
+        // ad/credit blocks, and HI bracket-heavy files whose release
+        // name hid the HI flag (live Frieren pt2 mojibake x334,
+        // Bear pt3/pt4 9 ad blocks, Squid Game pt3 36% HI blocks).
+        const adCount=blocks.filter(b=>/(www\.|https?:\/\/|\S+@\S+\.(com|net|org|pt)|opensubtitles|allsubs|addic7ed)/i.test(b[1])).length;
+        const hiRatio=blocks.length?blocks.filter(b=>/^\[.*\]$|^\(.*\)$|♪/.test(b[1].trim())).length/blocks.length:0;
+        const moji=mojibake||0;
+        const defect=(moji>=10?600:0)+(adCount>=3?300:adCount*60)+(hiRatio>0.25?300:0);
         pool.push({cand:r,
           hash:crypto.createHash('sha1').update(blocks.map(b=>b.join('|')).join('\n')).digest('hex'),
-          total:r.score+contentScoreStats(stats,type),
-          plausible:plausibleStats(stats,type),stats});
+          total:r.score+contentScoreStats(stats,type,runtimeMin)-defect,
+          plausible:plausibleStats(stats,type,runtimeMin)&&moji<10,stats});
       }else{
         failures++;batchFailures++;
         if(status===403||status===429)throttled=true;
@@ -616,9 +645,12 @@ async function runtimeMinutesInner(type,id,k){
         min=parseInt(v&&v.runtime,10)||0;
       }
       // Series meta.runtime is a series-level figure (live Stranger Things
-      // 65min vs 47min episode) - using it as episode floor wrongly put
-      // IA first over complete PT. Only episode runtime counts for series.
-      if(!min&&type!=='series')min=parseInt(meta.runtime,10)||0;
+      // 65min vs 47min episode) and Cinemeta episode entries carry no
+      // runtime at all, so min was always 0 for series and the
+      // completeness floor never applied (all-half PT would validate).
+      // 0.8x series runtime keeps that episode complete (floor 39min
+      // vs last ~46min) while still rejecting half-episodes.
+      if(!min)min=Math.round((parseInt(meta.runtime,10)||0)*(type==='series'?0.8:1));
     }else if(r.body)r.body.cancel().catch(()=>{});
   }catch(e){}
   // A transient failure must not disable the completeness floor for
@@ -724,7 +756,12 @@ async function fetchSrtInner(entry,baseUrl,signal){
     if(buf.length>2&&buf[0]===0x1f&&buf[1]===0x8b)buf=zlib.gunzipSync(buf,{maxOutputLength:5*1024*1024});
     if(buf.length>2&&buf[0]===0x50&&buf[1]===0x4b)return {text:null,status:s.status}; // zip, not srt
     const t=decodeSrt(buf,entry);
-    return {text:validSrt(t)?t:null,status:s.status};
+    // Count double-encoding in the RAW bytes: decodeSrt repairs it
+    // for server-side use, but a direct-URL player receives the raw
+    // mojibake, so validation must see the unrepaired count.
+    let mojibake=0;
+    try{mojibake=(new TextDecoder('utf-8',{fatal:true}).decode(buf).match(/Ã[\u0080-\u00BF]/g)||[]).length}catch(e){}
+    return {text:validSrt(t)?t:null,status:s.status,mojibake};
   }catch(e){return {text:null,status:e.code==='QUEUE_FULL'?429:0}}
 }
 
@@ -907,7 +944,7 @@ function directSubUrl(c){
 // ranking unchanged.
 const extraCache=new Map(),extraInflight=new Map();
 let gestdownBackoffUntil=0,subdlBackoffUntil=0;
-const subdlDiag={lastAt:null,lastStatus:'never',lastError:null,lastCount:0,lastUsable:0,lastZipOnly:0};
+const subdlDiag={lastAt:null,lastStatus:'never',lastError:null,lastCount:0,lastUsable:0,lastZipOnly:0,lastDropAt:null,lastDropReason:null,lastDownloadStatus:null};
 function extraRace(p,ms=6000){
   return Promise.race([p.catch(()=>[]),sleep(ms).then(()=>[])]);
 }
@@ -1227,25 +1264,42 @@ async function extraEntryText(e){
 // also reach 75% of runtime and not start late. Otherwise (PT missing/
 // incomplete, or runtime unreliable e.g. recut episodes) only broken,
 // empty, implausible, duplicate and relatively-half extras are dropped.
+const extraFailCache=new Map(); // url -> retry-after ts (negative cache)
+function noteExtraDrop(reason){
+  subdlDiag.lastDropAt=new Date().toISOString();
+  subdlDiag.lastDropReason=String(reason).slice(0,120);
+}
 async function validateExtras(list,type,runtimeMin,strict,ptHashes){
   if(!list.length)return list;
   const checked=await Promise.all(list.map(async e=>{
+    // A failed extra download was re-attempted on EVERY list request
+    // (no negative cache), hammering SubDL/Gestdown and burning quota
+    // while the entry was dropped anyway. Back off 10 minutes.
+    if((extraFailCache.get(e.url)||0)>Date.now()){noteExtraDrop('negative-cache '+e.id);return null}
     try{
       const text=await extraEntryText(e);
-      if(!text||!validSrt(text))return null;
+      if(!text||!validSrt(text)){if(extraFailCache.size>200)extraFailCache.clear();extraFailCache.set(e.url,Date.now()+600000);noteExtraDrop('invalid '+e.id);return null}
       const blocks=parse(text),stats=srtStatsFromBlocks(blocks);
-      if(!plausibleStats(stats,type))return null;
+      if(!plausibleStats(stats,type,runtimeMin)){noteExtraDrop('implausible '+e.id+' blocks='+stats.blocks+' last='+Math.round(stats.last/60)+'min perMin='+stats.perMin);return null}
       const hash=crypto.createHash('sha1').update(blocks.map(b=>b.join('|')).join('\n')).digest('hex');
       return {e,stats,hash};
-    }catch(err){return null}
+    }catch(err){
+      if(extraFailCache.size>200)extraFailCache.clear();extraFailCache.set(e.url,Date.now()+600000);
+      if(e.id.includes('-sd')){
+        subdlDiag.lastDownloadStatus=err.status||0;
+        if(err.status===429||err.status===403||err.status>=500)
+          subdlBackoffUntil=Date.now()+Math.min(3600000,Math.max(60000,err.retryMs||300000));
+      }
+      noteExtraDrop('download '+e.id+' status='+(err.status||err.message||'erro'));
+      return null}
   }));
   const ok=checked.filter(Boolean);
   const maxLast=Math.max(...ok.map(x=>x.stats.last),0);
   const seen=new Set(ptHashes||[]),out=[];
   for(const x of ok){
     if(seen.has(x.hash))continue;
-    if(strict&&runtimeMin>0&&(x.stats.last<runtimeMin*60*0.75||x.stats.first>runtimeMin*60*0.15))continue;
-    if(!strict&&maxLast>0&&x.stats.last<maxLast*0.8)continue;
+    if(strict&&runtimeMin>0&&(x.stats.last<runtimeMin*60*0.75||x.stats.first>runtimeMin*60*0.15)){noteExtraDrop('strict-half '+x.e.id+' last='+Math.round(x.stats.last/60)+'min runtime='+runtimeMin);continue}
+    if(!strict&&maxLast>0&&x.stats.last<maxLast*0.8){noteExtraDrop('relative-half '+x.e.id);continue}
     seen.add(x.hash);out.push(x.e);
   }
   if(out.length<list.length)console.log('extras validados',out.length,'de',list.length);
@@ -1436,7 +1490,13 @@ const server=http.createServer(async(req,res)=>{
           res.writeHead(200,srtHeaders);
           return res.end();
         }
-        const srt=await getSrt(type,id,extra,cand);
+        let srt;
+        try{srt=await getSrt(type,id,extra,cand)}
+        catch(e){
+          if(/sem legenda inglesa/.test(e.message||''))
+            return send(404,'text/plain','sem legenda inglesa para traduzir');
+          throw e;
+        }
         res.writeHead(200,srtHeaders);
         return res.end(srt);
       }
