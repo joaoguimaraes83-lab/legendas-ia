@@ -1,4 +1,4 @@
-// Legendas Português por IA v0.5.8 - Stremio/Nuvio addon (no dependencies, Node 18+)
+// Legendas Português por IA v0.5.9 - Stremio/Nuvio addon (no dependencies, Node 18+)
 // v0.5.7 REDESIGN - direct PT URLs, no proxy bottleneck. Live failure of
 // v0.5.6: manifest/list OK but every /srt PT pick timed out >60s. Cause:
 // validation downloads from the single Render IP got it rate-limited by
@@ -24,7 +24,7 @@ const PORT=process.env.PORT||7000, CACHE=path.join(__dirname,'cache');
 const CONCURRENCY=Math.max(1,Math.min(4,+process.env.TRANSLATE_CONCURRENCY||2));
 const CHUNK=100;
 fs.mkdirSync(CACHE,{recursive:true});
-const manifest={id:'org.legendas.ia',version:'0.5.8',name:'Legendas Português por IA',
+const manifest={id:'org.legendas.ia',version:'0.5.9',name:'Legendas Português por IA',
   description:'Legenda portuguesa existente ou tradução IA do inglês para português europeu',
   resources:[{name:'subtitles',types:['movie','series'],idPrefixes:['tt']}],
   types:['movie','series'],idPrefixes:['tt'],catalogs:[],behaviorHints:{configurable:false}};
@@ -288,7 +288,7 @@ function scoreCandidate(c,extra,type,id){
   if(/\b(sdh|hi|forced|forcada|cc)\b/i.test(name))score-=250;
   if(/\b(cam|ts|telesync|hdcam|hardcoded|hc)\b/i.test(name))score-=200;
   if(/\b(dual|multi|dublado)\b/i.test(name))score-=40;
-  if(/trailer/i.test(name))score-=300;
+  if(/trailer|preview/i.test(name))score-=600;
   if(/25 ?fps/.test(name))score-=150; // name says 25fps even if fpsMilli lies
   if(/23 ?976|23 ?98/.test(name))score+=30;
   // series: exact season/episode metadata wins, mismatch loses hard
@@ -360,7 +360,7 @@ async function mapPool(items,n,fn){
   }));
   return out;
 }
-async function validatedCandidates(subs,langs,baseUrl,extra,type,id,limit=4){
+async function validatedCandidates(subs,langs,baseUrl,extra,type,id,limit=4,runtimeMin=0){
   const ranked=rankedCandidates(subs,langs,extra,type,id);
   const empty=[];empty.degraded=false;empty.hasGood=false;
   empty.rankedCount=ranked.length;empty.rankedCandidates=ranked;
@@ -379,7 +379,7 @@ async function validatedCandidates(subs,langs,baseUrl,extra,type,id,limit=4){
   const hashOf=t=>crypto.createHash('sha1').update(parse(t).map(b=>b.join('|')).join('\n')).digest('hex');
   while(idx<ranked.length&&idx<maxScan){
     const batch=ranked.slice(idx,idx+batchSize);idx+=batch.length;scanned+=batch.length;
-    const results=await mapPool(batch,1,r=>fetchSrtDetailed(r.c,baseUrl));
+    const results=await mapPool(batch,2,r=>fetchSrtDetailed(r.c,baseUrl));
     let batchFailures=0,throttled=false;
     batch.forEach((r,i)=>{
       const {text,status}=results[i];
@@ -398,7 +398,7 @@ async function validatedCandidates(subs,langs,baseUrl,extra,type,id,limit=4){
     // sync score already pushes split/forced files far down the
     // ranking, so a top batch of only half-files is not a realistic
     // failure mode worth 12 extra downloads on every request.
-    const goodHashes=new Set(completeOnly(pool).map(x=>x.hash));
+    const goodHashes=new Set(completeOnly(pool,runtimeMin).map(x=>x.hash));
     if(goodHashes.size>=limit)break;
     // Throttled, or a whole batch failed server-side/network-side:
     // asking for more candidates only deepens the limit. The caller
@@ -407,7 +407,7 @@ async function validatedCandidates(subs,langs,baseUrl,extra,type,id,limit=4){
     if(batchFailures===batch.length&&results.some(r=>!r.text&&(r.status===0||r.status>=500)))break;
     // Dead links / invalid content only: try the next small batch.
   }
-  const good=completeOnly(pool);
+  const good=completeOnly(pool,runtimeMin);
   const seen=new Set(),out=[];
   for(const x of (good.length?good:pool).sort((a,b)=>b.total-a.total)){
     if(seen.has(x.hash))continue;seen.add(x.hash);out.push(x);
@@ -423,11 +423,16 @@ async function validatedCandidates(subs,langs,baseUrl,extra,type,id,limit=4){
     out.degraded?'(degradado)':'');
   return out;
 }
-function completeOnly(pool){
+function completeOnly(pool,runtimeMin){
   const plaus=pool.filter(x=>x.plausible&&x.stats);
   if(!plaus.length)return [];
   const maxLast=Math.max(...plaus.map(x=>x.stats.last));
-  const complete=plaus.filter(x=>x.stats.last>=maxLast*0.8&&x.stats.first<=maxLast*0.15);
+  // Absolute completeness vs known runtime: relative-only passed when
+  // EVERY candidate was a half (live Two Towers: 4 entries ending
+  // ~60min of a 179min film). 75% allows credits/dialogue ending early;
+  // no upper bound (extended editions legitimately exceed runtime).
+  const floor=runtimeMin?runtimeMin*60*0.75:0;
+  const complete=plaus.filter(x=>x.stats.last>=Math.max(maxLast*0.8,floor)&&x.stats.first<=maxLast*0.15);
   // A file spanning the whole episode at half the dialogue density of
   // the others is forced/sparse (live: Grey's S10E1 pt4, 734 blocks vs
   // 1485 over the same 85min) - drop it when denser alternatives exist.
@@ -446,6 +451,26 @@ async function bestCandidate(subs,langs,baseUrl,extra,type,id){
 // spend). Stale entries are kept up to 24h and served if a refresh
 // fails, so a throttled list endpoint degrades to yesterday's list
 // instead of an empty one. Concurrent identical requests share one fetch.
+const runtimeCache=new Map();
+async function runtimeMinutes(type,id){
+  const imdb=id.split(':')[0],k=type+'|'+id,hit=runtimeCache.get(k);
+  if(hit&&Date.now()-hit.at<24*3600*1000)return hit.min;
+  let min=0;
+  try{
+    const r=await fetchT(`https://v3-cinemeta.strem.io/meta/${type}/${imdb}.json`,{},4000);
+    if(r.ok){const meta=(await r.json()).meta||{};
+      if(type==='series'&&Array.isArray(meta.videos)){
+        const [,se,ep]=id.split(':');
+        const v=meta.videos.find(v=>+v.season===+se&&+v.episode===+ep);
+        min=parseInt(v&&v.runtime,10)||0;
+      }
+      if(!min)min=parseInt(meta.runtime,10)||0;
+    }
+  }catch(e){}
+  runtimeCache.set(k,{at:Date.now(),min});
+  if(runtimeCache.size>100)runtimeCache.delete(runtimeCache.keys().next().value);
+  return min;
+}
 const LIST_TTL=6*3600*1000,LIST_STALE=24*3600*1000;
 const listCache=new Map(),listInflight=new Map(),validCache=new Map();
 async function osList(type,id,extra){
@@ -686,9 +711,9 @@ const server=http.createServer(async(req,res)=>{
       // (Cloudflare, CORS *, UTF-8 SRT) - the same URLs the official
       // OpenSubtitles addon returns. Render downloads nothing here:
       // no validation traffic, so its IP rate limit cannot break PT.
-      const subs=await osList(type,id,extra);
+      const [subs,runtimeMin]=await Promise.all([osList(type,id,extra),runtimeMinutes(type,id)]);
       const ptRanked=rankedCandidates(subs,['por','pob'],extra,type,id);
-      // v0.5.8: metadata-only ranking offered half-files first (live
+      // v0.5.9: metadata-only ranking offered half-files first (live
       // 23 Dec: Shawshank pt1 ended 71min, Return of the King all 4
       // ended <=106min). Validate sequentially (max 10, concurrency 1,
       // stop on throttle), cache the validated pick 6h, still serve
@@ -696,12 +721,13 @@ const server=http.createServer(async(req,res)=>{
       // downloads fail - never an empty list while PT exists.
       const vk=type+'|'+id+'|'+extra;
       let picked=validCache.get(vk);
-      if(!picked||Date.now()-picked.at>LIST_TTL){
+      if(!picked||Date.now()-picked.at>(picked.validated?LIST_TTL:3600*1000)){
         const base=(process.env.OPENSUBTITLES_ADDON||'https://opensubtitles-v3.strem.io').replace(/\/$/,'');
-        const v=await validatedCandidates(subs,['por','pob'],base,extra,type,id,4).catch(()=>null);
+        const v=await validatedCandidates(subs,['por','pob'],base,extra,type,id,4,runtimeMin).catch(()=>null);
         const good=v&&v.hasGood?v.map(x=>x.cand):[];
-        picked={at:Date.now(),list:good.length?good:ptRanked.slice(0,4),validated:good.length>0};
-        if(picked.validated){validCache.set(vk,picked);if(validCache.size>50)validCache.delete(validCache.keys().next().value)}
+        picked={at:Date.now(),list:good.length?good:ptRanked.slice(0,4),validated:good.length>0,incomplete:!good.length&&ptRanked.length>0&&runtimeMin>0};
+        if(picked.incomplete)console.log('PT incompleto vs runtime',id,runtimeMin,'min - IA primeiro');
+        if(picked.validated||picked.incomplete){validCache.set(vk,picked);if(validCache.size>50)validCache.delete(validCache.keys().next().value)}
       }
       const entries=[];
       for(const r of picked.list){
@@ -717,7 +743,7 @@ const server=http.createServer(async(req,res)=>{
         const enRanked=rankedCandidates(subs,['en'],extra,type,id);
         if(enRanked.length)iaCandId='ia:'+enRanked[0].c.id;
       }
-      if(iaCandId)entries.push(iaEntry(iaCandId));
+      if(iaCandId){if(picked.incomplete)entries.unshift(iaEntry(iaCandId));else entries.push(iaEntry(iaCandId))}
       console.log('lista',id,'entradas',entries.length,'pt-diretas',
         entries.length-(iaCandId?1:0),'ia',iaCandId?'sim':'não');
       return send(200,'application/json',JSON.stringify({subtitles:entries}));
