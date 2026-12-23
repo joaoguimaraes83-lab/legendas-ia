@@ -1,6 +1,6 @@
-// Legendas Português por IA v0.6.9 - Stremio/Nuvio addon (no dependencies, Node 18+)
-// v0.6.9: IA entry only - served IA SRT starts with a yellow
-// "Legendas feitas por IA by JG" credit cue (0.5-4s, shortened
+// Legendas Português por IA v0.7.0 - Stremio/Nuvio addon (no dependencies, Node 18+)
+// v0.7.0: IA entry only - served IA SRT starts with an aqua-green
+// "Legendas feitas por Inteligência Artificial by JG" credit cue (0.5-4s, shortened
 // to end just before the first dialogue cue when that leaves >=1s on
 // screen; otherwise it overlaps and players stack it). Added at
 // serve time in buildSrt, NOT stored in the disk cache, so already-
@@ -72,12 +72,12 @@ const PORT=process.env.PORT||7000, CACHE=path.join(__dirname,'cache');
 const CONCURRENCY=Math.max(1,Math.min(4,+process.env.TRANSLATE_CONCURRENCY||2));
 const CHUNK=100;
 fs.mkdirSync(CACHE,{recursive:true});
-const manifest={id:'org.legendas.ia',version:'0.6.9',name:'Legendas Português por IA',
+const manifest={id:'org.legendas.ia',version:'0.7.0',name:'Legendas Português por IA',
   description:'Legenda portuguesa existente ou tradução IA do inglês para português europeu',
   resources:[{name:'subtitles',types:['movie','series'],idPrefixes:['tt']}],
   types:['movie','series'],idPrefixes:['tt'],catalogs:[],behaviorHints:{configurable:false}};
 const sleep=ms=>new Promise(r=>setTimeout(r,ms));
-const UA='Mozilla/5.0 (compatible; LegendasPortuguesIA/0.6.9)';
+const UA='Mozilla/5.0 (compatible; LegendasPortuguesIA/0.7.0)';
 // Bounded semaphore with slot transfer: the woken waiter inherits the
 // slot (inFlight is not decremented first), so a new arrival can never
 // sneak in between wake and resume and exceed the cap. Queue length
@@ -903,7 +903,7 @@ async function pruneCache(){
 // burst could run unbounded parallel Gemini translations (quota and
 // memory). Cache hits bypass the queue.
 const translateSlot=makeSemaphore(2,6,5*60*1000);
-// Yellow credit cue prepended to the IA SRT at serve time only
+// Aqua-green credit cue prepended to the IA SRT at serve time only
 // (never written to the disk cache, so cached translations gain it
 // without re-translating). No existing cue is shifted or altered -
 // blocks are renumbered and otherwise preserved verbatim. Overlap:
@@ -911,10 +911,15 @@ const translateSlot=makeSemaphore(2,6,5*60*1000);
 // just before it (still >=1s on screen); if dialogue starts almost
 // immediately, the credit keeps 0.5-4s and overlaps - SRT players
 // stack simultaneous cues instead of dropping either.
-const IA_CREDIT_TEXT='Legendas feitas por IA by JG';
+const IA_CREDIT_TEXT='Legendas feitas por Inteligência Artificial by JG';
+const IA_CREDIT_COLOR='#7FFFD4';
 function withIaCredit(srt){
   if(typeof srt!=='string'||!srt.trim())return srt;
   if(srt.includes(IA_CREDIT_TEXT))return srt; // idempotent
+  // Upgrade the v0.6.9 yellow/short credit if an old served copy is re-fed.
+  srt=srt.replace('<font color="#FFFF00">Legendas feitas por IA by JG</font>',
+    '<font color="'+IA_CREDIT_COLOR+'">'+IA_CREDIT_TEXT+'</font>');
+  if(srt.includes(IA_CREDIT_TEXT))return srt;
   const blocks=[];
   let firstStart=Infinity;
   for(const raw of srt.replace(/^\uFEFF/,'').replace(/\r/g,'').trim().split(/\n\s*\n/)){
@@ -932,7 +937,7 @@ function withIaCredit(srt){
     return p(Math.floor(ms/3600000),2)+':'+p(Math.floor(ms/60000)%60,2)+':'+
       p(Math.floor(ms/1000)%60,2)+','+p(ms%1000,3)};
   const credit=[fmt(0.5)+' --> '+fmt(end),
-    '<font color="#FFFF00">'+IA_CREDIT_TEXT+'</font>'];
+    '<font color="'+IA_CREDIT_COLOR+'">'+IA_CREDIT_TEXT+'</font>'];
   return [credit,...blocks].map((b,i)=>(i+1)+'\n'+b[0]+'\n'+b[1]).join('\n\n')+'\n';
 }
 // IA entry only: PT entries are direct OpenSubtitles URLs and never
