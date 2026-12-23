@@ -1,4 +1,8 @@
-// Legendas Português por IA v0.6.5 - Stremio/Nuvio addon (no dependencies, Node 18+)
+// Legendas Português por IA v0.6.6 - Stremio/Nuvio addon (no dependencies, Node 18+)
+// v0.6.6 audit fixes: validated PT picks are no longer backfilled with
+// unvalidated halves/absurd dumps; Gestdown/SubDL extras are content-
+// validated (broken/empty/half/duplicate dropped, Gestdown proxied for
+// UTF-8+ad cleaning); total entries capped at 8 including IA.
 // v0.6.5 SECURITY: SubDL download URLs carry api_key upstream, so they
 // are NEVER handed to players. Entries point at /srt/subdl/<signed
 // token>.srt; the key is stripped before signing and re-added only
@@ -36,12 +40,12 @@ const PORT=process.env.PORT||7000, CACHE=path.join(__dirname,'cache');
 const CONCURRENCY=Math.max(1,Math.min(4,+process.env.TRANSLATE_CONCURRENCY||2));
 const CHUNK=100;
 fs.mkdirSync(CACHE,{recursive:true});
-const manifest={id:'org.legendas.ia',version:'0.6.5',name:'Legendas Português por IA',
+const manifest={id:'org.legendas.ia',version:'0.6.6',name:'Legendas Português por IA',
   description:'Legenda portuguesa existente ou tradução IA do inglês para português europeu',
   resources:[{name:'subtitles',types:['movie','series'],idPrefixes:['tt']}],
   types:['movie','series'],idPrefixes:['tt'],catalogs:[],behaviorHints:{configurable:false}};
 const sleep=ms=>new Promise(r=>setTimeout(r,ms));
-const UA='Mozilla/5.0 (compatible; LegendasPortuguesIA/0.6.5)';
+const UA='Mozilla/5.0 (compatible; LegendasPortuguesIA/0.6.6)';
 // Bounded semaphore with slot transfer: the woken waiter inherits the
 // slot (inFlight is not decremented first), so a new arrival can never
 // sneak in between wake and resume and exceed the cap. Queue length
@@ -144,7 +148,7 @@ async function gemini(prompt){
   throw lastErr||new Error('Gemini indisponível');
 }
 function cleanText(s){
-  return s.replace(/<[^>]+>/g,'').replace(/&nbsp;/gi,' ').replace(/&amp;/gi,'&')
+  return s.replace(/\uFFFD/g,'').replace(/<[^>]+>/g,'').replace(/&nbsp;/gi,' ').replace(/&amp;/gi,'&')
     .replace(/&quot;/gi,'"').replace(/&#39;|&apos;/gi,"'").replace(/&#x([0-9a-f]+);/gi,(_,n)=>{try{return String.fromCodePoint(parseInt(n,16))}catch(e){return ''}}).replace(/&#(\d+);/g,(_,n)=>{try{return String.fromCodePoint(+n)}catch(e){return ''}}).replace(/\s+/g,' ').trim();
 }
 const TIMING_RE=/^(\d{1,2}):(\d{2}):(\d{2})[,.](\d{1,3})\s*-->\s*(\d{1,2}):(\d{2}):(\d{2})[,.](\d{1,3})/;
@@ -177,7 +181,7 @@ function parse(srt){
   }).filter(Boolean);
 }
 function validSrt(t){return typeof t==='string'&&parse(t).length>=5}
-const AD_RE=/(opensubtitles|piratatuga|baixar.*legenda|legenda.*baixad|anuncie o seu produto|www\.\S+|https?:\/\/|\b[a-z0-9-]+\.(tv|net|com|org|pt|info|biz)\b)/i;
+const AD_RE=/(opensubtitles|addic7ed|allsubs|gestdown|subvault|piratatuga|baixar.*legenda|legenda.*baixad|anuncie o seu produto|www\.\S+|https?:\/\/|\b[a-z0-9-]+\.(tv|net|com|org|pt|info|biz)\b)/i;
 // Rebuild every served PT file: renumber, sort, strip HTML/entities and
 // known ad/credit blocks, repair end<=start, drop exact duplicates.
 // Players are strict; source files often are not.
@@ -955,7 +959,7 @@ async function gestdownInner(type,id,extra){
           let u;try{u=new URL(x.downloadUri||x.download,base)}catch(e){continue}
           if(u.origin!==new URL(base).origin)continue;
           if(!/^\/subtitles\/download\/[A-Za-z0-9_-]+$/.test(u.pathname))continue;
-          out.push({id:'legendas-ia-gd'+(out.length+1),url:u.toString(),lang:'por'});
+          out.push({id:'legendas-ia-gd'+(out.length+1),url:'/srt/gestdown/'+u.hostname+u.pathname+'.srt',lang:'por'});
           if(out.length>=2)return out;
         }
       }
@@ -1172,6 +1176,81 @@ function extraEntries(type,id,extra){
   }
   return extraRace(extraInflight.get(k));
 }
+
+// --- Gestdown proxy + extra-source content validation (v0.6.6) -------
+// Audit 23 Dec: gd direct files were non-UTF8 in 7/18 and one was an
+// empty 200; sd/gd offered halves and 23% of sd entries 502'd on open.
+// Extras are now downloaded once at list time (cached), checked for
+// plausibility/completeness/duplicates, and broken ones are dropped
+// instead of offered. Gestdown is served through this proxy cleaned
+// to UTF-8 like SubDL.
+const gestdownCache=new Map(),gestdownInflight=new Map();
+const GESTDOWN_HOSTS=new Set(['api.gestdown.info','api.subvault.tv']);
+async function fetchGestdownSrt(host,dlId){
+  if(!GESTDOWN_HOSTS.has(host)||!/^[A-Za-z0-9_-]{1,128}$/.test(dlId))return null;
+  const cacheId=host+'/'+dlId;
+  const hit=gestdownCache.get(cacheId);
+  if(hit&&Date.now()-hit.at<6*3600*1000)return hit.text;
+  const file=path.join(CACHE,'gestdown-'+crypto.createHash('sha256').update(cacheId).digest('hex').slice(0,32)+'.pt.srt');
+  const disk=readCachedSrt(file,7*24*3600*1000);
+  if(disk){cacheSet(gestdownCache,cacheId,{at:Date.now(),text:disk},50);return disk}
+  if(!gestdownInflight.has(cacheId)){
+    gestdownInflight.set(cacheId,(async()=>{
+      const r=await fetchT('https://'+host+'/subtitles/download/'+dlId,
+        {headers:{Accept:'application/x-subrip,text/plain,*/*'}},10000);
+      if(!r.ok||!r.body){if(r.body)r.body.cancel().catch(()=>{});
+        const e=new Error('gestdown download '+r.status);e.status=r.status;throw e}
+      const buf0=await readCapped(r,5*1024*1024);
+      if(!buf0)throw new Error('gestdown demasiado grande');
+      let buf=buf0;
+      if(buf.length>2&&buf[0]===0x1f&&buf[1]===0x8b)buf=zlib.gunzipSync(buf,{maxOutputLength:5*1024*1024});
+      if(buf.length>2&&buf[0]===0x50&&buf[1]===0x4b)throw new Error('gestdown zip');
+      const text=decodeSrt(buf,null);
+      if(!validSrt(text))throw new Error('gestdown srt inválido/vazio');
+      const cleaned=cleanSrt(text);
+      const out=validSrt(cleaned)?cleaned:normalizeSrt(text);
+      cacheSet(gestdownCache,cacheId,{at:Date.now(),text:out},50);
+      try{writeCache(file,out)}catch(e){}
+      return out;
+    })().finally(()=>gestdownInflight.delete(cacheId)));
+  }
+  return gestdownInflight.get(cacheId);
+}
+async function extraEntryText(e){
+  const sd=e.url.match(/^\/srt\/subdl\/([^/]+)\.srt$/);
+  if(sd)return fetchSubdlSrt(sd[1]);
+  const gd=e.url.match(/^\/srt\/gestdown\/([^/]+)\/subtitles\/download\/([A-Za-z0-9_-]+)\.srt$/);
+  if(gd)return fetchGestdownSrt(gd[1],gd[2]);
+  return null;
+}
+// strict=true when a validated complete PT exists: extras must then
+// also reach 75% of runtime and not start late. Otherwise (PT missing/
+// incomplete, or runtime unreliable e.g. recut episodes) only broken,
+// empty, implausible, duplicate and relatively-half extras are dropped.
+async function validateExtras(list,type,runtimeMin,strict,ptHashes){
+  if(!list.length)return list;
+  const checked=await Promise.all(list.map(async e=>{
+    try{
+      const text=await extraEntryText(e);
+      if(!text||!validSrt(text))return null;
+      const blocks=parse(text),stats=srtStatsFromBlocks(blocks);
+      if(!plausibleStats(stats,type))return null;
+      const hash=crypto.createHash('sha1').update(blocks.map(b=>b.join('|')).join('\n')).digest('hex');
+      return {e,stats,hash};
+    }catch(err){return null}
+  }));
+  const ok=checked.filter(Boolean);
+  const maxLast=Math.max(...ok.map(x=>x.stats.last),0);
+  const seen=new Set(ptHashes||[]),out=[];
+  for(const x of ok){
+    if(seen.has(x.hash))continue;
+    if(strict&&runtimeMin>0&&(x.stats.last<runtimeMin*60*0.75||x.stats.first>runtimeMin*60*0.15))continue;
+    if(!strict&&maxLast>0&&x.stats.last<maxLast*0.8)continue;
+    seen.add(x.hash);out.push(x.e);
+  }
+  if(out.length<list.length)console.log('extras validados',out.length,'de',list.length);
+  return out;
+}
 const ID_RE=/^tt\d{1,12}(?::\d{1,4}:\d{1,4})?$/;
 const server=http.createServer(async(req,res)=>{
   const cors={'Access-Control-Allow-Origin':'*',
@@ -1244,7 +1323,7 @@ const server=http.createServer(async(req,res)=>{
             const good=v&&v.hasGood?v.map(x=>x.cand):[];
             let p;
             if(good.length){
-              p={at:Date.now(),list:good,validated:true,incomplete:false,ttl:LIST_TTL};
+              p={at:Date.now(),list:good,validated:true,incomplete:false,ttl:LIST_TTL,hashes:v.map(x=>x.hash)};
             }else if(stale&&stale.validated){
               // Refresh throttled/failed: keep serving the previously
               // validated pick, retry validation in 10 minutes.
@@ -1270,7 +1349,11 @@ const server=http.createServer(async(req,res)=>{
       const entries=[],seenEntry=new Set();
       // Backfill from the full ranking if a picked candidate's direct
       // URL is not on an allowed host, instead of offering fewer PT.
-      for(const r of [...picked.list,...ptRanked]){
+      // v0.6.6: backfilling a validated pick from the unvalidated
+      // ranking reintroduced halves/absurd dumps in pt2-pt4 (audit:
+      // Interstellar pt3 ended 4.2min, Your Name pt4 17026 blocks).
+      // Validated picks stand alone; extras+IA provide alternatives.
+      for(const r of (picked.validated?picked.list:[...picked.list,...ptRanked])){
         if(entries.length>=4)break;
         const cid=String(r.c.id);
         if(seenEntry.has(cid))continue;
@@ -1287,14 +1370,30 @@ const server=http.createServer(async(req,res)=>{
           .filter(r=>/^[A-Za-z0-9_-]{1,64}$/.test(String(r.c.id)));
         if(enRanked.length)iaCandId='ia:'+enRanked[0].c.id;
       }
-      for(const e of await extraP){
+      const extras=await Promise.race([
+        validateExtras(await extraP,type,runtimeMin,!!picked.validated,picked.hashes).catch(()=>[]),
+        sleep(4000).then(()=>[])]);
+      for(const e of extras){
         const abs=e.url.startsWith('/')?`${proto}://${host}${e.url}`:e.url;
-        if(entries.length<8&&!entries.some(x=>x.url===abs))entries.push({...e,url:abs});
+        if(entries.length<8-(iaCandId?1:0)&&!entries.some(x=>x.url===abs))entries.push({...e,url:abs});
       }
       if(iaCandId){if(picked.incomplete)entries.unshift(iaEntry(iaCandId));else entries.push(iaEntry(iaCandId))}
       console.log('lista',id,'entradas',entries.length,'pt-diretas',
         entries.length-(iaCandId?1:0),'ia',iaCandId?'sim':'não');
       return send(200,'application/json',JSON.stringify({subtitles:entries}));
+    }
+    m=url.pathname.match(/^\/srt\/gestdown\/([^/]+)\/subtitles\/download\/([A-Za-z0-9_-]+)\.srt$/);
+    if(m){
+      const srtHeaders={'Content-Type':'application/x-subrip; charset=utf-8',...cors,
+        'X-Content-Type-Options':'nosniff','Cache-Control':'public, max-age=86400',
+        'Content-Disposition':'inline; filename="legendas-pt.srt"'};
+      if(req.method==='HEAD'){res.writeHead(200,srtHeaders);return res.end()}
+      try{
+        const srt=await fetchGestdownSrt(m[1],m[2]);
+        if(!srt)return send(404,'text/plain','not found');
+        res.writeHead(200,srtHeaders);return res.end(srt);
+      }catch(e){console.log('gestdown proxy falhou',String(e.message||e).slice(0,120));
+        return send(502,'text/plain','legenda indisponível')}
     }
     m=url.pathname.match(/^\/srt\/subdl\/([^/]+)\.srt$/);
     if(m){
@@ -1388,4 +1487,4 @@ if(require.main===module){
   if(pruneTimer.unref)pruneTimer.unref();
   server.listen(PORT,()=>console.log('Legendas Português por IA v'+manifest.version,'on',PORT));
 }
-module.exports={extraEntries,gestdownInner,subdlInner,subdlDiag,subdlProxyPath,subdlVerifyToken,fetchSubdlSrt,scoreCandidate,rankedCandidates,plausibleSrt,srtStats,contentScore,cleanSrt,parse,validSrt,extraParams,manifest,validatedCandidates,completeOnly};
+module.exports={extraEntries,validateExtras,fetchGestdownSrt,gestdownInner,subdlInner,subdlDiag,subdlProxyPath,subdlVerifyToken,fetchSubdlSrt,scoreCandidate,rankedCandidates,plausibleSrt,srtStats,contentScore,cleanSrt,parse,validSrt,extraParams,manifest,validatedCandidates,completeOnly};
