@@ -1,4 +1,11 @@
-// Legendas Português por IA v0.6.8 - Stremio/Nuvio addon (no dependencies, Node 18+)
+// Legendas Português por IA v0.6.9 - Stremio/Nuvio addon (no dependencies, Node 18+)
+// v0.6.9: IA entry only - served IA SRT starts with a yellow
+// "Legendas feitas por IA by JG" credit cue (0.5-4s, shortened
+// to end just before the first dialogue cue when that leaves >=1s on
+// screen; otherwise it overlaps and players stack it). Added at
+// serve time in buildSrt, NOT stored in the disk cache, so already-
+// cached translations gain it with zero re-translation/Gemini quota.
+// Direct PT and proxied SubDL/Gestdown entries are untouched.
 // v0.6.8 audit fixes (64 fresh titles +1, 267 non-IA entries opened):
 // completeness had NO upper bound, so double-episode files validated
 // as good and poisoned relative completeness (live Office S1E1 only
@@ -65,12 +72,12 @@ const PORT=process.env.PORT||7000, CACHE=path.join(__dirname,'cache');
 const CONCURRENCY=Math.max(1,Math.min(4,+process.env.TRANSLATE_CONCURRENCY||2));
 const CHUNK=100;
 fs.mkdirSync(CACHE,{recursive:true});
-const manifest={id:'org.legendas.ia',version:'0.6.8',name:'Legendas Português por IA',
+const manifest={id:'org.legendas.ia',version:'0.6.9',name:'Legendas Português por IA',
   description:'Legenda portuguesa existente ou tradução IA do inglês para português europeu',
   resources:[{name:'subtitles',types:['movie','series'],idPrefixes:['tt']}],
   types:['movie','series'],idPrefixes:['tt'],catalogs:[],behaviorHints:{configurable:false}};
 const sleep=ms=>new Promise(r=>setTimeout(r,ms));
-const UA='Mozilla/5.0 (compatible; LegendasPortuguesIA/0.6.8)';
+const UA='Mozilla/5.0 (compatible; LegendasPortuguesIA/0.6.9)';
 // Bounded semaphore with slot transfer: the woken waiter inherits the
 // slot (inFlight is not decremented first), so a new arrival can never
 // sneak in between wake and resume and exceed the cap. Queue length
@@ -896,15 +903,48 @@ async function pruneCache(){
 // burst could run unbounded parallel Gemini translations (quota and
 // memory). Cache hits bypass the queue.
 const translateSlot=makeSemaphore(2,6,5*60*1000);
+// Yellow credit cue prepended to the IA SRT at serve time only
+// (never written to the disk cache, so cached translations gain it
+// without re-translating). No existing cue is shifted or altered -
+// blocks are renumbered and otherwise preserved verbatim. Overlap:
+// if the first dialogue cue starts late enough, the credit ends
+// just before it (still >=1s on screen); if dialogue starts almost
+// immediately, the credit keeps 0.5-4s and overlaps - SRT players
+// stack simultaneous cues instead of dropping either.
+const IA_CREDIT_TEXT='Legendas feitas por IA by JG';
+function withIaCredit(srt){
+  if(typeof srt!=='string'||!srt.trim())return srt;
+  if(srt.includes(IA_CREDIT_TEXT))return srt; // idempotent
+  const blocks=[];
+  let firstStart=Infinity;
+  for(const raw of srt.replace(/^\uFEFF/,'').replace(/\r/g,'').trim().split(/\n\s*\n/)){
+    const lines=raw.trim().split('\n');
+    const ti=lines.findIndex(x=>x.includes('-->'));
+    if(ti<0||ti>=lines.length-1)continue;
+    const secs=timingSecs(lines[ti]);if(!secs)continue;
+    firstStart=Math.min(firstStart,secs[0]);
+    blocks.push([normTiming(lines[ti]),lines.slice(ti+1).join('\n')]);
+  }
+  if(!blocks.length)return srt;
+  let end=4;
+  if(firstStart>0.5&&firstStart<4&&firstStart-0.05-0.5>=1)end=firstStart-0.05;
+  const fmt=x=>{const ms=Math.round(x*1000);const p=(n,l)=>String(n).padStart(l,'0');
+    return p(Math.floor(ms/3600000),2)+':'+p(Math.floor(ms/60000)%60,2)+':'+
+      p(Math.floor(ms/1000)%60,2)+','+p(ms%1000,3)};
+  const credit=[fmt(0.5)+' --> '+fmt(end),
+    '<font color="#FFFF00">'+IA_CREDIT_TEXT+'</font>'];
+  return [credit,...blocks].map((b,i)=>(i+1)+'\n'+b[0]+'\n'+b[1]).join('\n\n')+'\n';
+}
 // IA entry only: PT entries are direct OpenSubtitles URLs and never
 // reach this code. Downloads the best EN candidate (bounded: chosen
 // candidate, then up to 3 ranked fallbacks, 1 retry each) and
-// translates with Gemini. Result cached on disk 30 days.
+// translates with Gemini. Result cached on disk 30 days (without the
+// credit cue; withIaCredit adds it on every serve).
 async function buildSrt(type,id,extra,key,onSource,candId){
   const file=path.join(CACHE,key+'.pt.srt');
   const cached=readCachedSrt(file);
-  if(cached)return cached;
-  return translateSlot(()=>buildSrtInner(type,id,extra,key,onSource,candId,file));
+  if(cached)return withIaCredit(cached);
+  return withIaCredit(await translateSlot(()=>buildSrtInner(type,id,extra,key,onSource,candId,file)));
 }
 async function buildSrtInner(type,id,extra,key,onSource,candId,file){
   const cached=readCachedSrt(file); // another build may have finished queued
@@ -1638,4 +1678,4 @@ if(require.main===module){
   if(pruneTimer.unref)pruneTimer.unref();
   server.listen(PORT,()=>console.log('Legendas Português por IA v'+manifest.version,'on',PORT));
 }
-module.exports={extraEntries,validateExtras,fetchGestdownSrt,gestdownInner,subdlInner,subdlDiag,subdlProxyPath,subdlVerifyToken,fetchSubdlSrt,scoreCandidate,rankedCandidates,plausibleSrt,srtStats,contentScore,cleanSrt,parse,validSrt,extraParams,manifest,validatedCandidates,completeOnly};
+module.exports={extraEntries,validateExtras,fetchGestdownSrt,gestdownInner,subdlInner,subdlDiag,subdlProxyPath,subdlVerifyToken,fetchSubdlSrt,scoreCandidate,rankedCandidates,plausibleSrt,srtStats,contentScore,cleanSrt,parse,validSrt,extraParams,manifest,validatedCandidates,completeOnly,withIaCredit};
