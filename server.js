@@ -1,4 +1,4 @@
-// Legendas Português por IA v0.5.9 - Stremio/Nuvio addon (no dependencies, Node 18+)
+// Legendas Português por IA v0.6.0 - Stremio/Nuvio addon (no dependencies, Node 18+)
 // v0.5.7 REDESIGN - direct PT URLs, no proxy bottleneck. Live failure of
 // v0.5.6: manifest/list OK but every /srt PT pick timed out >60s. Cause:
 // validation downloads from the single Render IP got it rate-limited by
@@ -24,7 +24,7 @@ const PORT=process.env.PORT||7000, CACHE=path.join(__dirname,'cache');
 const CONCURRENCY=Math.max(1,Math.min(4,+process.env.TRANSLATE_CONCURRENCY||2));
 const CHUNK=100;
 fs.mkdirSync(CACHE,{recursive:true});
-const manifest={id:'org.legendas.ia',version:'0.5.9',name:'Legendas Português por IA',
+const manifest={id:'org.legendas.ia',version:'0.6.0',name:'Legendas Português por IA',
   description:'Legenda portuguesa existente ou tradução IA do inglês para português europeu',
   resources:[{name:'subtitles',types:['movie','series'],idPrefixes:['tt']}],
   types:['movie','series'],idPrefixes:['tt'],catalogs:[],behaviorHints:{configurable:false}};
@@ -333,6 +333,9 @@ function plausibleSrt(t,type){
   const st=srtStats(t);if(!st)return false;
   // Forced/partial files span the whole film with very few blocks;
   // density separates them from real dialogue subtitles.
+  // Absurd density = signs/karaoke ASS dump (live Your Name: 17026 blocks,
+  // ~168/min), not dialogue. Normal dialogue stays well under 30/min.
+  if(st.perMin>30)return false;
   if(type==='series')return st.blocks>=60&&st.last>=600&&st.perMin>=3;
   return st.blocks>=150&&st.last>=2400&&st.perMin>=3;
 }
@@ -464,7 +467,10 @@ async function runtimeMinutes(type,id){
         const v=meta.videos.find(v=>+v.season===+se&&+v.episode===+ep);
         min=parseInt(v&&v.runtime,10)||0;
       }
-      if(!min)min=parseInt(meta.runtime,10)||0;
+      // Series meta.runtime is a series-level figure (live Stranger Things
+      // 65min vs 47min episode) - using it as episode floor wrongly put
+      // IA first over complete PT. Only episode runtime counts for series.
+      if(!min&&type!=='series')min=parseInt(meta.runtime,10)||0;
     }
   }catch(e){}
   runtimeCache.set(k,{at:Date.now(),min});
@@ -713,7 +719,7 @@ const server=http.createServer(async(req,res)=>{
       // no validation traffic, so its IP rate limit cannot break PT.
       const [subs,runtimeMin]=await Promise.all([osList(type,id,extra),runtimeMinutes(type,id)]);
       const ptRanked=rankedCandidates(subs,['por','pob'],extra,type,id);
-      // v0.5.9: metadata-only ranking offered half-files first (live
+      // v0.6.0: metadata-only ranking offered half-files first (live
       // 23 Dec: Shawshank pt1 ended 71min, Return of the King all 4
       // ended <=106min). Validate sequentially (max 10, concurrency 1,
       // stop on throttle), cache the validated pick 6h, still serve
